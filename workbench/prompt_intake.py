@@ -23,6 +23,15 @@ NON_CONTENT_SECTION_LABELS = (
     "设计要求",
 )
 
+# A scoped business section is the user's own boundary for "this is the page content".
+BUSINESS_SECTION_LABELS = ("主体内容",)
+CONCLUSION_LABELS = ("底部结论", "核心结论", "核心判断")
+# Anchored at the line start so a line that also carries a business fact survives, and gated on a
+# form cue so a request-shaped sentence that only names a business action is not deleted.
+FORM_INSTRUCTION_LINE = re.compile(
+    r"^请(?:采用|把以下内容)[^。！？\n]*?(?:版式|排版|布局|组织成|视觉模块|结构)[^。！？\n]*?(?:[。！？]|$)"
+)
+
 
 @dataclass(frozen=True)
 class PromptIntake:
@@ -33,6 +42,7 @@ class PromptIntake:
     style_constraints: dict[str, str] = field(default_factory=dict)
     forbidden_actions: list[str] = field(default_factory=list)
     raw_prompt: str = ""
+    business_scope_explicit: bool = False
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -59,15 +69,21 @@ def make_user_task_title(prompt: str, fallback: str = "新建 PPT 任务") -> st
     if not clean:
         return fallback
 
-    quoted = re.search(r"[《“\"](?P<title>[^》”\"\n]{2,80})[》”\"]", clean)
-    if quoted:
-        return quoted.group("title").strip()[:40]
-
-    labeled = re.search(r"(?:^|[【\s])(?:标题|主标题|上屏标题)[】:：]\s*(?P<title>[^。；;，,\n]{2,80})", clean)
+    labeled = re.search(
+        r"(?:^|[【\s])(?:标题|主标题|上屏标题)[】:：]\s*(?P<title>"
+        r"《[^》\n]{2,100}》|“[^”\n]{2,100}”|\"[^\"\n]{2,100}\"|"
+        r"「[^」\n]{2,100}」|『[^』\n]{2,100}』|[^。；;，,\n]{2,80})",
+        clean,
+    )
     if labeled:
-        return labeled.group("title").strip()[:40]
+        return _clean_title_value(labeled.group("title"))[:40]
 
-    simplified = re.sub(r"^请(?:帮我)?(?:只)?生成\s*\d*\s*页?\s*PPT[：:，,\s]*", "", clean, flags=re.I)
+    explicit = _extract_bracketed_title(clean)
+    if explicit:
+        return explicit[:40]
+
+    first_line = next((line.strip() for line in clean.splitlines() if line.strip()), clean)
+    simplified = re.sub(r"^请(?:帮我)?(?:只)?生成\s*\d*\s*页?\s*PPT[：:，,\s]*", "", first_line, flags=re.I)
     simplified = re.sub(r"^生成\s*\d*\s*页?\s*PPT[：:，,\s]*", "", simplified, flags=re.I)
     simplified = re.sub(r"^PPT[：:，,\s]*", "", simplified, flags=re.I)
     simplified = re.sub(r"【[^】]{1,24}】", " ", simplified)
@@ -77,14 +93,12 @@ def make_user_task_title(prompt: str, fallback: str = "新建 PPT 任务") -> st
 
 def _extract_title(title: str, prompt: str) -> str:
     explicit = str(title or "").strip()
-    match = re.search(r"[《\"](?P<title>[^》\"\n]{3,100})[》\"]", prompt)
-    if match:
-        quoted = _normalize_whitespace(match.group("title"))
-        if quoted:
-            return quoted[:100]
     labeled = _extract_labeled(prompt, ("上屏标题", "主标题", "标题"))
     if labeled:
-        return labeled[:100]
+        return _clean_title_value(labeled)[:100]
+    bracketed = _extract_bracketed_title(prompt)
+    if bracketed:
+        return bracketed[:100]
     return explicit[:100]
 
 
@@ -96,6 +110,45 @@ def _extract_labeled(text: str, labels: tuple[str, ...]) -> str:
         if matched:
             return _normalize_whitespace(matched.group("value"))
     return ""
+
+
+def _extract_bracketed_title(text: str) -> str:
+    title_pattern = re.compile(
+        r"(?:《(?P<angle>[^》\n]{2,100})》|“(?P<curly>[^”\n]{2,100})”|"
+        r"\"(?P<ascii>[^\"\n]{2,100})\"|「(?P<corner>[^」\n]{2,100})」|"
+        r"『(?P<book>[^』\n]{2,100})』)[。！？!?]?"
+    )
+    first_content_line = True
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        is_first_content_line = first_content_line
+        first_content_line = False
+        generation = re.match(
+            r"^(?:请(?:帮我)?(?:只)?生成|生成)\s*\d*\s*页?\s*PPT[：:，,\s]*",
+            line,
+            flags=re.I,
+        )
+        candidate = line[generation.end() :].strip() if generation else line
+        candidate = re.sub(r"^(?:P\d{1,2}|第\s*\d+\s*页)[：:，,\s]*", "", candidate, flags=re.I)
+        matched = title_pattern.match(candidate) if generation else title_pattern.fullmatch(candidate)
+        if matched and (is_first_content_line or generation or matched.group("angle")):
+            return _normalize_whitespace(next(value for value in matched.groupdict().values() if value))
+    return ""
+
+
+def _clean_title_value(value: str) -> str:
+    clean = _normalize_whitespace(value)
+    match = re.fullmatch(
+        r"(?:《(?P<angle>[^》]{2,100})》|“(?P<curly>[^”]{2,100})”|"
+        r"\"(?P<ascii>[^\"]{2,100})\"|「(?P<corner>[^」]{2,100})」|"
+        r"『(?P<book>[^』]{2,100})』)[。！？!?]?",
+        clean,
+    )
+    if match:
+        clean = next(value for value in match.groupdict().values() if value)
+    return _normalize_whitespace(clean)
 
 
 def _extract_bracket_section(text: str, labels: tuple[str, ...]) -> str:
@@ -114,9 +167,11 @@ def _extract_bracket_section(text: str, labels: tuple[str, ...]) -> str:
     return ""
 
 
-def _extract_screen_copy(text: str) -> list[str]:
+def _extract_screen_copy(text: str) -> tuple[list[str], bool]:
     explicit = _extract_bracket_section(text, ("上屏内容", "页面文案", "必须使用的页面文案"))
-    scoped = explicit or _strip_raw_instructions(text)
+    business = _extract_bracket_section(text, BUSINESS_SECTION_LABELS)
+    business_scoped = bool(business and not explicit)
+    scoped = explicit or business or _strip_raw_instructions(text)
     lines: list[str] = []
     for raw_line in scoped.splitlines():
         line = raw_line.strip()
@@ -124,6 +179,10 @@ def _extract_screen_copy(text: str) -> list[str]:
             continue
         if any(marker in line for marker in RAW_INSTRUCTION_MARKERS):
             continue
+        if business_scoped:
+            line = FORM_INSTRUCTION_LINE.sub("", line).strip()
+            if not line:
+                continue
         line = re.sub(r"^[\-•]\s*", "", line)
         line = line.replace("主标题：", "上屏标题：")
         line = _normalize_whitespace(line)
@@ -131,9 +190,9 @@ def _extract_screen_copy(text: str) -> list[str]:
             continue
         lines.append(line)
     if lines:
-        return lines
+        return lines, business_scoped
     stripped = _strip_raw_instructions(scoped)
-    return [stripped] if stripped else []
+    return ([stripped] if stripped else []), business_scoped
 
 
 def _extract_style_constraints(text: str) -> dict[str, str]:
@@ -186,8 +245,8 @@ def normalize_prompt_intake(title: str, prompt: str) -> PromptIntake:
     raw = str(prompt or "").strip()
     clean_title = _extract_title(title, raw)
     page_type_hint = _extract_labeled(raw, ("页面类型", "页类型"))
-    conclusion = _extract_bracket_section(raw, ("底部结论", "核心结论", "核心判断"))
-    screen_copy = _extract_screen_copy(raw)
+    conclusion = _extract_bracket_section(raw, CONCLUSION_LABELS) or _extract_labeled(raw, CONCLUSION_LABELS)
+    screen_copy, business_scoped = _extract_screen_copy(raw)
     style_constraints = _extract_style_constraints(raw)
     forbidden = [marker for marker in RAW_INSTRUCTION_MARKERS if marker in raw]
     return PromptIntake(
@@ -198,6 +257,7 @@ def normalize_prompt_intake(title: str, prompt: str) -> PromptIntake:
         style_constraints=style_constraints,
         forbidden_actions=forbidden,
         raw_prompt=raw,
+        business_scope_explicit=business_scoped,
     )
 
 
@@ -210,7 +270,9 @@ def compact_for_blueprint(intake: PromptIntake, *, body_limit: int, support_limi
     support = intake.conclusion.strip() or body_source
     return {
         "headline": intake.title[:100],
-        "body": body_source[:body_limit].rstrip(),
-        "statement": intake.title[:100],
+        # Content the user scoped as the page body stays whole; the compact limit still
+        # governs prose the intake had to infer itself.
+        "body": body_source if intake.business_scope_explicit else body_source[:body_limit].rstrip(),
+        "statement": (intake.conclusion or intake.title)[:100],
         "support": support[:support_limit].rstrip(),
     }

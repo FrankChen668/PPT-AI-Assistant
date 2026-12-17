@@ -65,6 +65,30 @@ def _read_json(path: Path) -> dict[str, Any]:
     return payload
 
 
+def _reference_only_visual_source_ids(project_dir: Path) -> set[str]:
+    manifest_path = project_dir / "source_manifest.json"
+    if not manifest_path.is_file():
+        return set()
+    try:
+        manifest = _read_json(manifest_path)
+    except (OSError, ValueError):
+        return set()
+    records = manifest.get("records")
+    if not isinstance(records, list) or not records:
+        return set()
+    if any(
+        not isinstance(record, dict)
+        or record.get("source_type") != "visual_reference"
+        or record.get("reference_only") is not True
+        or record.get("status") not in (None, "")
+        or not isinstance(record.get("source_id"), str)
+        or not record["source_id"].strip()
+        for record in records
+    ):
+        return set()
+    return {record["source_id"] for record in records}
+
+
 def _normalize(value: object) -> str:
     text = str(value or "").strip().lower()
     return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", text)
@@ -122,6 +146,17 @@ def _topic_clusters(text: str) -> set[str]:
 def _title_and_body_are_clearly_unrelated(title: str, body: str) -> bool:
     title_clusters = _topic_clusters(title)
     body_clusters = _topic_clusters(body)
+    shared_chinese_phrases = {
+        title_run[index : index + 4]
+        for title_run in re.findall(r"[\u4e00-\u9fff]+", title.lower())
+        for index in range(len(title_run) - 3)
+    }
+    if shared_chinese_phrases and any(
+        phrase in body_run
+        for body_run in re.findall(r"[\u4e00-\u9fff]+", body.lower())
+        for phrase in shared_chinese_phrases
+    ):
+        return False
     return bool(title_clusters and body_clusters and title_clusters.isdisjoint(body_clusters))
 
 
@@ -209,6 +244,7 @@ def evaluate_planning_quality(
         for item in plan_rows
         if isinstance(item.get("slide_id", item.get("id")), int)
     }
+    reference_only_visual_source_ids = _reference_only_visual_source_ids(project_dir)
 
     hard_blockers: list[dict[str, Any]] = []
     quality_notes: list[dict[str, Any]] = []
@@ -227,8 +263,9 @@ def evaluate_planning_quality(
             )
         )
 
-    overloaded = set(overloaded_slide_ids or [])
+    overloaded_from_budget = set(overloaded_slide_ids or [])
     overloaded_from_blocks: set[int] = set()
+    reference_only_overloaded: set[int] = set()
     slide_details: list[dict[str, Any]] = []
     ordered_rows = [plan_by_id[slide_id] for slide_id in sorted(plan_ids)]
     for row in ordered_rows:
@@ -314,7 +351,20 @@ def evaluate_planning_quality(
                 )
             )
         if len(content_blocks) > MAX_CONTENT_BLOCKS_HARD:
-            overloaded_from_blocks.add(slide_id)
+            source_refs = row.get("source_refs")
+            references_visual_source = (
+                isinstance(source_refs, list)
+                and bool(source_refs)
+                and all(
+                    isinstance(source_ref, str)
+                    and source_ref in reference_only_visual_source_ids
+                    for source_ref in source_refs
+                )
+            )
+            if references_visual_source:
+                reference_only_overloaded.add(slide_id)
+            else:
+                overloaded_from_blocks.add(slide_id)
         if page_type in CONCLUSION_REQUIRED_PAGE_TYPES and len(evidence) < MIN_EVIDENCE_ITEMS:
             quality_notes.append(
                 _finding(
@@ -351,14 +401,27 @@ def evaluate_planning_quality(
             }
         )
 
-    overloaded.update(overloaded_from_blocks)
-    for slide_id in sorted(overloaded):
+    overloaded = overloaded_from_budget | overloaded_from_blocks | reference_only_overloaded
+    for slide_id in sorted(overloaded_from_budget | overloaded_from_blocks):
         hard_blockers.append(
             _finding(
                 "planning-content-overload",
                 f"Page exceeds the planning content budget of {MAX_CONTENT_BLOCKS_HARD} major blocks.",
                 slide_id=slide_id,
                 hard_blocker=True,
+            )
+        )
+    for slide_id in sorted(reference_only_overloaded - overloaded_from_budget):
+        row = plan_by_id.get(slide_id, {})
+        content_blocks = row.get("content_blocks")
+        block_count = len(content_blocks) if isinstance(content_blocks, list) else 0
+        quality_notes.append(
+            _finding(
+                "planning-content-overload",
+                f"Reference-only visual reconstruction exceeds the planning content budget of {MAX_CONTENT_BLOCKS_HARD} major blocks; manual visual review is required.",
+                slide_id=slide_id,
+                hard_blocker=False,
+                context={"content_block_count": block_count, "max_content_blocks_hard": MAX_CONTENT_BLOCKS_HARD},
             )
         )
 

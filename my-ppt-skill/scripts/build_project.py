@@ -20,7 +20,7 @@ from auto_copyfit_svg import CopyfitStats, run_auto_copyfit  # noqa: E402
 from build_config.fallback_policy import load_fallback_policy  # noqa: E402
 from check_svg_encoding import format_issues, validate_project_svg_output  # noqa: E402
 from copyfit_contract import ContractReport, validate_copyfit_contract  # noqa: E402
-from doctor_export import DoctorReport, run_export_doctor  # noqa: E402
+from doctor_export import DoctorReport, parse_svg_document, run_export_doctor  # noqa: E402
 from export.error_utils import (  # noqa: E402
     classify_export_error,
     fallback_action_hint,
@@ -47,6 +47,7 @@ from optimize_delivery_svg import DeliveryOptimizeStats, run_delivery_optimize  
 from pipeline import context_observability as context_obs  # noqa: E402
 from pipeline.build_phases import handle_authoring_phase, handle_finalize_skip_qa_phase  # noqa: E402
 from pipeline.build_types import NativeTextVerifyReport  # noqa: E402
+from pipeline.reconstruction_observations import apply_reconstruction_typography_fit  # noqa: E402
 from pipeline.stages import resolve_phase_options  # noqa: E402
 from pipeline.style_draft_gate import ensure_style_draft_selection, validate_style_draft_selection  # noqa: E402
 from planning_quality import evaluate_planning_quality  # noqa: E402
@@ -61,6 +62,7 @@ from quality.checks.repair import (  # noqa: E402
 from quality.checks.reporting import extract_quality_tiers  # noqa: E402
 from render_svg import render_project  # noqa: E402
 from render_theme import visual_width  # noqa: E402
+from safe_area_profiles import DEFAULT_SAFE_AREA_PROFILE  # noqa: E402
 from svg_to_pptx import (  # noqa: E402
     convert,
     load_native_conversion_report,
@@ -596,15 +598,19 @@ def _delivery_status_tuple(
     if native_hard_blockers > 0:
         return False, "blocked", [f"native_conversion_hard_blockers:{native_hard_blockers}"]
     if qa_report.ok:
-        if native_quality_notes > 0 or planning_quality_notes > 0:
-            quality_note_reasons: list[str] = []
-            if native_quality_notes > 0:
-                quality_note_reasons.append(f"native_conversion_quality_notes:{native_quality_notes}")
-            if planning_quality_notes > 0:
-                quality_note_reasons.append(f"planning_quality_notes:{planning_quality_notes}")
-            return True, "downloadable_with_notes", quality_note_reasons
+        quality_note_reasons: list[str] = []
+        if native_quality_notes > 0:
+            quality_note_reasons.append(f"native_conversion_quality_notes:{native_quality_notes}")
+        if planning_quality_notes > 0:
+            quality_note_reasons.append(f"planning_quality_notes:{planning_quality_notes}")
         if _qa_manual_review_required(qa_report):
-            return False, "artifact_created_but_visual_review_required", ["visual_review_required"]
+            return (
+                False,
+                "artifact_created_but_visual_review_required",
+                ["visual_review_required", *quality_note_reasons],
+            )
+        if quality_note_reasons:
+            return True, "downloadable_with_notes", quality_note_reasons
         return True, "approved", []
     reasons: list[str] = []
     if int(qa_report.errors) > 0:
@@ -833,7 +839,7 @@ def build_project(
     layout_lint_strict: bool = False,
     layout_quality_profile: str = "standard",
     enforce_blueprint_sync: bool = False,
-    safe_area_profile: str = "legacy",
+    safe_area_profile: str = DEFAULT_SAFE_AREA_PROFILE,
     safe_edge_whitelist: str = "header,footer",
     enable_visual_qa: bool = False,
     deterministic_repair: bool = False,
@@ -854,6 +860,18 @@ def build_project(
     started_at = datetime.now()
     started_perf = perf_counter()
     project_dir = project_dir.resolve()
+    if phase == "finalize" and skip_render:
+        svg_dir = project_dir / "svg_output"
+        svg_files = sorted(svg_dir.glob("slide_*.svg"))
+        expected_count = _blueprint_slide_count(project_dir)
+        if not svg_files or (not svg_only_export and not expected_count):
+            raise RuntimeError("Cannot finalize an empty project.")
+        for slide_id in range(1, expected_count + 1):
+            if not (svg_dir / f"slide_{slide_id:02d}.svg").is_file():
+                raise RuntimeError(f"Missing SVG for slide {slide_id}.")
+        _raise_on_invalid_svg_encoding(project_dir)
+        for svg_file in svg_files:
+            parse_svg_document(svg_file.read_text(encoding="utf-8"))
     normalized_changed_slides = sorted({int(item) for item in (changed_slides or []) if int(item) > 0})
     repair_enabled = bool(deterministic_repair or auto_repair_failed_slides)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M")
@@ -1036,6 +1054,7 @@ def build_project(
             f"blocks_total={slide_plan_stats.blocks_total}"
         )
 
+    strict_delivery_gate = phase == "finalize" and (strict or quality_mode in {"release-safe", "premium"})
     if not svg_only_export:
         planning_report = evaluate_planning_quality(
             project_dir,
@@ -1050,11 +1069,18 @@ def build_project(
             f"notes={planning_summary.get('planning_note_count', 0)}"
         )
         print(planning_report_path)
-        if planning_report.get("planning_status") == "blocked":
+        planning_blockers = planning_report.get("hard_blockers", [])
+        density_only = bool(planning_blockers) and all(
+            item["code"] == "planning-content-overload" for item in planning_blockers
+        )
+        if planning_report.get("planning_status") == "blocked" and not (
+            phase == "finalize" and skip_render and not strict_delivery_gate and density_only
+        ):
             overloaded = planning_summary.get("content_overload_slide_count", 0)
             prefix = "Budget policy check failed before rendering/export. " if overloaded else ""
             raise RuntimeError(
                 prefix
+                + ("Draft export eligible: planning-content-overload. " if density_only else "")
                 + "Planning quality gate failed before rendering/export. "
                 + "Fix blueprint/slide_plan semantics and rerun.\n"
                 + (
@@ -1137,7 +1163,6 @@ def build_project(
                 f"report: {contract_report.report_path}"
             )
 
-    strict_delivery_gate = phase == "finalize" and (strict or quality_mode in {"release-safe", "premium"})
     if strict_delivery_gate:
         auto_selected_note = ensure_style_draft_selection(project_dir, auto_select_first=True)
         if auto_selected_note:
@@ -1149,6 +1174,14 @@ def build_project(
                 "Style drafts gate failed before export. "
                 "Low-confidence style routing requires valid style_drafts selection.\n"
                 f"{details}"
+            )
+
+    if phase == "finalize":
+        typography_fit = apply_reconstruction_typography_fit(project_dir)
+        if typography_fit["fitted"] or typography_fit["skipped"]:
+            print(
+                "Reconstruction typography fit: "
+                f"fitted={len(typography_fit['fitted'])}, skipped={len(typography_fit['skipped'])}"
             )
 
     if auto_copyfit:
@@ -1243,7 +1276,14 @@ def build_project(
             f"errors={layout_lint_report.errors}, warnings={layout_lint_report.warnings}"
         )
         print(project_dir / "qa" / "layout-lint-report.md")
-        if not layout_lint_report.ok:
+        layout_only = all(
+            item.code in {"text-overlap", "text-outside-canvas", "text-overflow", "overflow-risk-high"}
+            for item in layout_lint_report.findings
+            if item.severity == "error"
+        )
+        if not layout_lint_report.ok and not (
+            phase == "finalize" and skip_render and not strict_delivery_gate and layout_only
+        ):
             raise RuntimeError(
                 "Layout lint failed before export. "
                 "Fix svg_output/ and rerun, or disable lint for this build.\n"
@@ -2024,7 +2064,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--safe-area-profile",
         choices=("legacy", "presentation"),
-        default="legacy",
+        default=DEFAULT_SAFE_AREA_PROFILE,
         help="Safe-area warning profile for layout lint/QA. presentation is stricter near slide edges.",
     )
     parser.add_argument(

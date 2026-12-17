@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import threading
+import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +14,7 @@ from pathlib import Path
 STATUS_FILE = "workbench_status.json"
 SVG_OUTPUT_DIR = "svg_output"
 REVISIONS_DIR = "revisions"
+CANDIDATES_DIR = "qa/candidates"
 
 SLIDE_STATUSES = {
     "not_attempted",
@@ -74,6 +79,19 @@ def slide_svg_path(project_path: Path, slide_id: int) -> Path:
     return project_path / SVG_OUTPUT_DIR / f"slide_{slide_id:02d}.svg"
 
 
+def slide_candidate_path(project_path: Path, slide_id: int, run_id: str) -> Path:
+    return project_path / CANDIDATES_DIR / f"slide_{int(slide_id):06d}-{run_id}.svg"
+
+
+def resolve_slide_candidate_path(project_path: Path, candidate: dict) -> Path | None:
+    relative = str(candidate.get("path") or "").strip()
+    if not relative:
+        return None
+    root = (project_path / CANDIDATES_DIR).resolve()
+    path = (project_path / relative).resolve()
+    return path if root in path.parents and path.suffix.lower() == ".svg" else None
+
+
 def _parse_iso(value: object) -> datetime | None:
     if not value:
         return None
@@ -113,7 +131,27 @@ def save_status(project_path: Path, status: dict, *, touch: bool = True) -> dict
             status["updated_at"] = now_iso()
         path = project_path / STATUS_FILE
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        payload = json.dumps(status, ensure_ascii=False, indent=2) + "\n"
+        tmp_path = path.parent / f".{path.name}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            last_error: PermissionError | None = None
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_path, path)
+                    last_error = None
+                    break
+                except PermissionError as exc:
+                    last_error = exc
+                    time.sleep(0.01 * (attempt + 1))
+            if last_error is not None:
+                raise last_error
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
         return status
 
 
@@ -292,7 +330,7 @@ def compute_export_readiness(project_path: Path, status: dict) -> dict:
     if blueprint_invalid:
         reasons.append("blueprint.json is invalid")
     if missing:
-        warnings.append("missing slides will use export placeholders: " + ", ".join(str(item) for item in missing))
+        reasons.append("Missing SVGs for slides: " + ", ".join(str(item) for item in missing))
     if qa_failed:
         warnings.append("qa failed slides remain exportable: " + ", ".join(str(item) for item in qa_failed))
     ready = not reasons
@@ -303,7 +341,7 @@ def compute_export_readiness(project_path: Path, status: dict) -> dict:
         "reasons": reasons,
         "warnings": warnings,
         "missing_slides": missing,
-        "placeholder_slides": missing,
+        "placeholder_slides": [],
         "qa_failed_slides": qa_failed,
     }
 
@@ -320,9 +358,13 @@ def backup_slide_revision(project_path: Path, slide_id: int, reason: str) -> str
         return ""
     revision_dir = project_path / REVISIONS_DIR / f"slide_{slide_id:02d}"
     revision_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().astimezone().strftime("%Y%m%dT%H%M%S_%f")
     safe_reason = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in reason).strip("-") or "revision"
     target = revision_dir / f"{stamp}-{safe_reason}.svg"
+    collision = 0
+    while target.exists():
+        collision += 1
+        target = revision_dir / f"{stamp}_{collision:04d}-{safe_reason}.svg"
     shutil.copy2(source, target)
     return str(target.relative_to(project_path)).replace("\\", "/")
 
@@ -332,7 +374,17 @@ def list_slide_revisions(project_path: Path, slide_id: int) -> list[dict]:
     if not revision_dir.exists():
         return []
     items = []
-    for path in sorted(revision_dir.glob("*.svg"), reverse=True):
+
+    def revision_sort_key(path: Path) -> tuple[str, int, int, str]:
+        match = re.match(r"^(\d{8})[-T](\d{6})(?:_(\d{6}))?(?:_(\d+))?(?:[-_]|$)", path.stem)
+        if match:
+            stamp = f"{match.group(1)}{match.group(2)}{match.group(3) or '000000'}"
+            collision = int(match.group(4) or 0)
+        else:
+            stamp, collision = "", 0
+        return stamp, collision, path.stat().st_mtime_ns, path.name
+
+    for path in sorted(revision_dir.glob("*.svg"), key=revision_sort_key, reverse=True):
         stat = path.stat()
         items.append(
             {
@@ -353,5 +405,8 @@ def restore_slide_revision(project_path: Path, slide_id: int, revision_name: str
     backup_slide_revision(project_path, slide_id, "before-restore")
     target = slide_svg_path(project_path, slide_id)
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
+    previous_mtime_ns = target.stat().st_mtime_ns if target.exists() else 0
+    restored_mtime_ns = max(time.time_ns(), previous_mtime_ns + 1, source.stat().st_mtime_ns + 1)
+    shutil.copyfile(source, target)
+    os.utime(target, ns=(restored_mtime_ns, restored_mtime_ns))
     return str(target.relative_to(project_path)).replace("\\", "/")

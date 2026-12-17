@@ -190,10 +190,11 @@ def compute_export_readiness_full(name: str, target: Path, status: dict) -> dict
 
     base = compute_export_readiness(target, status)
     reasons.extend(base.get("reasons", []))
+    warnings = list(base.get("warnings", []))
     overloaded_slides = _overloaded_slide_ids(target)
     if overloaded_slides:
-        reasons.append(
-            "Budget policy blocks export for overloaded slides: "
+        warnings.append(
+            "Strict export requires reducing content on overloaded slides: "
             + ", ".join(str(item) for item in overloaded_slides)
             + ". Compress or split the slide content before finalizing."
         )
@@ -223,7 +224,7 @@ def compute_export_readiness_full(name: str, target: Path, status: dict) -> dict
         "missing_slides": base.get("missing_slides", []),
         "placeholder_slides": base.get("placeholder_slides", []),
         "qa_failed_slides": base.get("qa_failed_slides", []),
-        "warnings": base.get("warnings", []),
+        "warnings": warnings,
         "budget_overloaded_slides": overloaded_slides,
         "preflight_blocking_findings": preflight_findings,
         "preflight_findings": preflight_findings,

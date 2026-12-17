@@ -31,12 +31,17 @@ from workbench.state import (
     compute_project_status,
     list_slide_revisions,
     load_status,
+    resolve_slide_candidate_path,
     restore_slide_revision as restore_slide_revision,
     save_status,
     update_export_status as update_export_status,
 )
 from workbench.routes import resolve_route
 from workbench.task_store import initialize_task_store
+from workbench.request_limits import request_body_limit
+from workbench.reconstruction_uploads import load_visual_upload, read_visual_page, stage_visual_upload
+from workbench.reconstruction_service import canvas_format_for_frame, copy_visual_sources, generate_visual_slide, visual_model_config
+from workbench.provider_runtime import supports_visual_input
 from workbench.page_authoring import (
     PAGE_TYPES,
     append_slide_to_project,
@@ -47,6 +52,7 @@ from workbench.page_authoring import (
     migrate_project_slide_identity,
     normalize_content_handling,
     normalize_page_style,
+    reorder_slides_in_project,
     repair_budget_overload as repair_budget_overload,
     update_page_authoring_evidence,
 )
@@ -54,8 +60,10 @@ from workbench.generation import (
     DEFAULT_SETTINGS_PATH,
     auto_generate_project,
     auto_generate_slide as auto_generate_slide,
+    drain_provider_request_records,
     load_generation_config,
     public_generation_settings,
+    reset_provider_request_records as reset_provider_request_records,
     sanitize_generation_error_message,
     update_generation_settings,
     user_facing_generation_error as user_facing_generation_error,
@@ -98,6 +106,9 @@ from workbench.real_generation_guards import (
 )
 from workbench.project_post_handlers import (
     handle_project_finalize,
+    handle_slide_candidate_accept,
+    handle_slide_candidate_reject,
+    handle_slide_svg_elements,
     handle_slide_auto_generate,
     handle_slide_export_pptx,
     handle_slide_qa,
@@ -118,19 +129,32 @@ from workbench.connections import (
     delete_connection,
     list_connection_models,
     list_connections,
+    probe_unsaved_connection,
+    provider_presets,
     seed_connection_from_settings,
     test_connection,
     update_connection,
 )
 from workbench.role_routing import (
     DEFAULT_ROLE_ROUTING_PATH,
+    GENERATION_ROLES,
     load_role_routing,
     resolve_role_config,
     update_role_routing,
 )
 from workbench.generation import call_model_generate
+from workbench.svg_direct_edit import SvgDirectEditError, svg_edit_state
 from workbench.generation_settings import GenerationConfig
+from workbench.provider_runtime import (
+    PROVIDER_ATTEMPT_PAYLOAD_KEYS,
+    PROVIDER_ATTEMPT_EVENT_TYPE,
+    PROVIDER_POSTPROCESS_SEGMENT_KEYS,
+    PROVIDER_POSTPROCESS_EVENT_TYPE,
+    shape_provider_request_events,
+)
 from workbench.project_writer import (
+    SCENES,
+    SCENE_MAP,
     set_context as set_project_writer_context,
     create_design_spec as _pw_create_design_spec,
     create_outline as _pw_create_outline,
@@ -141,8 +165,12 @@ from workbench.project_writer import (
     create_slide_visual_plan as _pw_create_slide_visual_plan,
     write_project_files as _pw_write_project_files,
     split_prompt as _pw_split_prompt,
+    wrap_text,
+    write_placeholder_svg,
 )
+from workbench.style_tokens import read_design_tokens
 from workbench.task_writer import (
+    save_outline_failure_evidence,
     set_context as set_task_writer_context,
     route_policy_text as _tw_route_policy_text,
     create_agent_task as _tw_create_agent_task,
@@ -154,6 +182,7 @@ from workbench.task_writer import (
     create_workbench_task as _tw_create_workbench_task,
     parse_source_inputs as _tw_parse_source_inputs,
     prepare_document_sources as _tw_prepare_document_sources,
+    format_document_intake_diagnostics as _tw_format_document_intake_diagnostics,
 )
 from workbench.integrations import (
     set_context as set_integrations_context,
@@ -202,7 +231,6 @@ generate_executor_packet = _load_symbol("generate_executor_packet", "generate_ex
 evaluate_budget_policy = _load_symbol("generate_slide_plan", "evaluate_budget_policy")
 
 PROJECT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-SCENES = {"report", "proposal", "product"}
 STYLE_PROFILES = {"consulting_blue", "tech_dark", "minimal_white", "consulting_classic"}
 GENERATION_MODES = {"api_auto"}
 DECK_TYPES = {"single", "multi"}
@@ -220,27 +248,6 @@ _TASK_STORE_MIGRATED_KEYS: set[tuple[str, str]] = set()
 _PREVIEW_EVENT_LOCK = threading.Lock()
 _PREVIEW_EVENT_CACHE: dict[tuple[str, int, str, str], float] = {}
 _PREVIEW_EVENT_DEDUP_SECONDS = 10.0
-
-SCENE_MAP = {
-    "report": {
-        "audience": "management reviewers",
-        "decision_goal": "understand progress, risks, and next actions",
-        "purpose": "项目汇报",
-        "quality_profile": "presentation",
-    },
-    "proposal": {
-        "audience": "executive decision makers and proposal reviewers",
-        "decision_goal": "evaluate solution value and approve next-stage action",
-        "purpose": "投标方案 / 售前汇报",
-        "quality_profile": "premium",
-    },
-    "product": {
-        "audience": "customers and internal product stakeholders",
-        "decision_goal": "understand product value, core capability, and adoption path",
-        "purpose": "产品介绍",
-        "quality_profile": "presentation",
-    },
-}
 
 _STYLE_FONT_TITLE = '"PingFang SC", "Microsoft YaHei", "Arial", sans-serif'
 _STYLE_FONT_BODY = '"PingFang SC", "Microsoft YaHei", "Arial", sans-serif'
@@ -688,6 +695,20 @@ def project_dir(name: str) -> Path:
     return path
 
 
+def project_path_override(name: str) -> Path | None:
+    path = project_dir(name)
+    if PROJECTS_DIR.resolve() == (SKILL_DIR / "projects").resolve():
+        return None
+    return path
+
+
+def project_cli_path(name: str) -> str:
+    override = project_path_override(name)
+    if override is not None:
+        return str(override)
+    return f"projects/{validate_project_name(name)}"
+
+
 def read_json_body(handler: SimpleHTTPRequestHandler) -> dict:
     length = int(handler.headers.get("Content-Length", "0"))
     if length <= 0:
@@ -735,16 +756,20 @@ def run_document_intake(project_name: str, quality_threshold: int = 55) -> dict[
     parse_payload, warning = io_read_json_object(parse_report_path, encoding="utf-8")
     if warning:
         raise ValueError(str(warning.get("message") or "无法读取 parse_report.json"))
-    gate_passed = bool(parse_payload.get("gate_passed")) if isinstance(parse_payload, dict) else False
+    parse_report = parse_payload if isinstance(parse_payload, dict) else {}
+    gate_passed = bool(parse_report.get("gate_passed"))
+    warnings = parse_report.get("warnings")
     return {
         "project": name,
         "parse_report_path": str(parse_report_path),
         "source_manifest_path": str(source_manifest_path),
         "document_ir_path": str(document_ir_path),
         "gate_passed": gate_passed,
-        "parse_quality_score": int((parse_payload or {}).get("parse_quality_score") or 0),
-        "fallback_triggered": bool((parse_payload or {}).get("fallback_triggered")),
-        "record_count": len((parse_payload or {}).get("records") or []),
+        "quality_threshold": int(parse_report.get("quality_threshold") or quality_threshold),
+        "parse_quality_score": int(parse_report.get("parse_quality_score") or 0),
+        "fallback_triggered": bool(parse_report.get("fallback_triggered")),
+        "record_count": len(parse_report.get("records") or []),
+        "warnings": warnings if isinstance(warnings, list) else [],
     }
 
 def template_binding_status(target: Path) -> dict:
@@ -894,6 +919,13 @@ def task_store():
     return store
 
 
+def invalidate_slide_review_for_project(project_name: str, slide_id: int) -> bool:
+    store = task_store()
+    task = store.get_task_by_project(project_name)
+    task_id = str(task.get("id") or "")
+    return store.delete_slide_review(task_id, slide_id) if task_id else False
+
+
 def allocate_slide_id_for_project(project_name: str, target: Path) -> int:
     observed_ids = migrate_project_slide_identity(target)
     store = task_store()
@@ -954,6 +986,62 @@ def record_page_event_for_project(
     except Exception as exc:
         sys.stderr.write(f"[workbench] failed to record page event {event_type}: {exc}\n")
         return {}
+
+
+def record_provider_request_telemetry(
+    project_name: str,
+    slide_id: int,
+    generation_request_id: int | str,
+    records: dict,
+    *,
+    first_attempt_seq: int = 1,
+) -> dict:
+    events = shape_provider_request_events(
+        project_name,
+        slide_id,
+        generation_request_id,
+        records,
+        first_attempt_seq=first_attempt_seq,
+    )
+    attempt_events = 0
+    postprocess_events = 0
+    for event in events:
+        record_page_event_for_project(
+            project_name,
+            slide_id,
+            event["event_type"],
+            phase=event["phase"],
+            status=event["status"],
+            started_at=event["started_at"],
+            ended_at=event["ended_at"],
+            duration_ms=event["duration_ms"],
+            payload=event["payload"],
+        )
+        if event["event_type"] == PROVIDER_ATTEMPT_EVENT_TYPE:
+            attempt_events += 1
+        else:
+            postprocess_events += 1
+    return {
+        "attempt_events": attempt_events,
+        "postprocess_events": postprocess_events,
+        "next_attempt_seq": first_attempt_seq + attempt_events,
+    }
+
+
+def record_provider_request_telemetry_for_slide(
+    project_name: str,
+    slide_id: int,
+    generation_request_id: int | str,
+    *,
+    first_attempt_seq: int = 1,
+) -> dict:
+    return record_provider_request_telemetry(
+        project_name,
+        slide_id,
+        generation_request_id,
+        drain_provider_request_records(),
+        first_attempt_seq=first_attempt_seq,
+    )
 
 
 def task_session_payload(store) -> dict:
@@ -1033,6 +1121,18 @@ def enrich_slides_for_workbench(
         slide["review_issue_tags"] = review.get("issue_tags") or []
         slide["review_notes"] = review.get("notes") or ""
         slide["review_updated_at"] = review.get("updated_at") or ""
+        candidate = slide.get("candidate") if isinstance(slide.get("candidate"), dict) else None
+        candidate_path = resolve_slide_candidate_path(target, candidate) if candidate else None
+        if candidate and candidate_path and candidate_path.is_file():
+            official = slide_path(target, slide_no, "svg_output")
+            current_hash = hashlib.sha256(official.read_bytes()).hexdigest() if official.is_file() else ""
+            slide["candidate"] = {
+                "available": True,
+                "stale": current_hash != str(candidate.get("base_hash") or ""),
+                "generated_at": str(candidate.get("generated_at") or ""),
+            }
+        else:
+            slide["candidate"] = None
         enriched.append(slide)
     return enriched
 
@@ -1174,7 +1274,7 @@ def run_finalize_fresh(project: str, quality_mode: str) -> dict:
     command = [
         sys.executable,
         "scripts/build_project.py",
-        f"projects/{project}",
+        project_cli_path(project),
         "--phase",
         "finalize",
         "--skip-render",
@@ -1213,7 +1313,7 @@ def run_finalize_cached_mode(project: str, quality_mode: str) -> dict:
         sys.executable,
         "scripts/run_mode.py",
         quality_mode,
-        f"projects/{project}",
+        project_cli_path(project),
     ]
     completed = subprocess.run(
         command,
@@ -1497,12 +1597,17 @@ def call_content_planning_model_generate(prompt: str, config: GenerationConfig) 
 
 def create_workbench_task(payload: dict) -> dict:
     planning_payload = dict(payload)
+    planning_payload.pop("source_grounded_context", None)
+    planning_payload.pop("source_grounded_ids", None)
     document_context = _tw_prepare_document_sources(planning_payload)
     if document_context is not None:
         planning_payload["project_name"] = document_context["project_name"]
         source_grounded_context = str(document_context.get("source_grounded_context") or "").strip()
         if source_grounded_context:
             planning_payload["source_grounded_context"] = source_grounded_context
+        source_grounded_ids = document_context.get("source_grounded_ids")
+        if isinstance(source_grounded_ids, list):
+            planning_payload["source_grounded_ids"] = list(source_grounded_ids)
     requested_name = str(payload.get("project_name") or "").strip()
     if document_context is not None:
         requested_name = str(planning_payload.get("project_name") or "").strip()
@@ -1560,6 +1665,8 @@ def _prepare_temporary_outline_document_context(payload: dict) -> tuple[dict, Pa
     if workspace.parent != projects_root or not workspace.name.startswith(OUTLINE_TEMP_PROJECT_PREFIX):
         raise ValueError("Temporary outline workspace escaped the controlled projects root.")
     planning_payload = dict(payload)
+    planning_payload.pop("source_grounded_context", None)
+    planning_payload.pop("source_grounded_ids", None)
     planning_payload["project_name"] = workspace.name
     try:
         document_context = _tw_prepare_document_sources(planning_payload)
@@ -1571,30 +1678,43 @@ def _prepare_temporary_outline_document_context(payload: dict) -> tuple[dict, Pa
         if not source_grounded_context:
             raise ValueError("Document outline preview did not produce source-grounded context.")
         planning_payload["source_grounded_context"] = source_grounded_context
+        source_grounded_ids = document_context.get("source_grounded_ids")
+        if isinstance(source_grounded_ids, list):
+            planning_payload["source_grounded_ids"] = list(source_grounded_ids)
         return planning_payload, workspace
-    except Exception:
+    except Exception as exc:
+        failure_message = str(exc)
+        try:
+            parse_report = json.loads((workspace / "parse_report.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            parse_report = {}
+        if (
+            isinstance(parse_report, dict)
+            and parse_report.get("gate_passed") is False
+            and "parse_quality_score=" not in failure_message
+        ):
+            diagnostics = _tw_format_document_intake_diagnostics(parse_report)
+            if diagnostics:
+                failure_message += f"; Intake diagnostics: {diagnostics}"
         _remove_temporary_outline_workspace(workspace)
+        if failure_message != str(exc) and isinstance(exc, ValueError):
+            raise ValueError(failure_message) from exc
         raise
 
 
 def _plan_outline_content(payload: dict) -> dict:
     planning_config = resolve_role_generation_config("content_planning")
-    if planning_config is not None and planning_config.model_source == "role_routing":
-        return plan_rough_deck_content(
-            payload,
-            config=planning_config,
-            generate=call_content_planning_model_generate,
-        )
     if planning_config is not None:
-        return plan_rough_deck_content(
-            payload,
-            config=planning_config,
-            generate=call_model_generate,
-        )
+        generator = call_content_planning_model_generate if planning_config.model_source == "role_routing" else call_model_generate
+        kwargs = {"config": planning_config, "generate": generator}
+    else:
+        kwargs = {"config_loader": lambda: load_generation_config(GENERATION_SETTINGS_PATH)}
     return plan_rough_deck_content(
         payload,
-        config_loader=lambda: load_generation_config(GENERATION_SETTINGS_PATH),
+        failure_recorder=lambda evidence: save_outline_failure_evidence(evidence, WORKBENCH_DB_PATH.parent / "tasks"),
+        **kwargs,
     )
+
 
 def build_project_name(deck_type: str) -> str:
     stamp = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -1635,6 +1755,14 @@ def remove_server_pid_file(path: Path, pid: int) -> None:
         path.unlink()
     except FileNotFoundError:
         pass
+
+
+def resolve_http_backend(environ: Mapping[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    backend = str(env.get("WORKBENCH_HTTP_BACKEND") or "fastapi").strip().lower()
+    if backend not in {"fastapi", "stdlib"}:
+        raise ValueError("WORKBENCH_HTTP_BACKEND must be fastapi or stdlib.")
+    return backend
 
 
 def slide_count_for_project(name: str) -> int:
@@ -1716,140 +1844,6 @@ def read_blueprint(target: Path) -> dict:
     return payload
 
 
-def read_design_tokens(target: Path) -> dict[str, str]:
-    tokens = {
-        "primary_color": "#123B7A",
-        "accent_color": "#FF7A1A",
-        "background_color": "#F7FAFF",
-        "text_color": "#172033",
-        "muted_color": "#667085",
-    }
-    path = target / "design_spec.md"
-    if not path.exists():
-        return tokens
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line.startswith("- ") or ":" not in line:
-            continue
-        key, value = line[2:].split(":", 1)
-        key = key.strip()
-        if key in tokens:
-            tokens[key] = value.strip()
-    return tokens
-
-
-def wrap_text(text: str, max_chars: int = 28, max_lines: int = 4) -> list[str]:
-    clean = " ".join(text.split())
-    lines: list[str] = []
-    current = ""
-    for char in clean:
-        current += char
-        if len(current) >= max_chars:
-            lines.append(current)
-            current = ""
-            if len(lines) >= max_lines:
-                break
-    if current and len(lines) < max_lines:
-        lines.append(current)
-    return lines or [clean[:max_chars]]
-
-
-def write_placeholder_svg(name: str, slide_id: int = 1) -> Path:
-    target = project_dir(name)
-    blueprint = read_blueprint(target)
-    slides = blueprint.get("slides")
-    if not isinstance(slides, list) or not slides:
-        raise ValueError("blueprint.json must contain at least one slide.")
-    if slide_id < 1 or slide_id > len(slides):
-        raise ValueError("slide id does not exist in blueprint.")
-    slide = slides[slide_id - 1]
-    content = slide.get("content", {}) if isinstance(slide, dict) else {}
-    title = str(content.get("headline") or content.get("statement") or slide.get("title") or "单页校验")
-    body = str(content.get("body") or content.get("support") or "")
-    title = re.sub(r"[A-Za-z][A-Za-z0-9\\-_/]*", "", title)
-    body = re.sub(r"[A-Za-z][A-Za-z0-9\\-_/]*", "", body)
-    title = " ".join(title.split()).strip(" -_") or "工作台流程校验"
-    body = " ".join(body.split()).strip()
-    tokens = read_design_tokens(target)
-    background_color = html_escape(tokens["background_color"])
-    primary_color = html_escape(tokens["primary_color"])
-    accent_color = html_escape(tokens["accent_color"])
-    text_color = html_escape(tokens["text_color"])
-    headline = html_escape(title)
-    body_lines = wrap_text(body, max_chars=30, max_lines=4)
-    variant = (slide_id - 1) % 3
-    if variant == 0:
-        body_tspans = "\n".join(
-            f'      <tspan x="104" dy="{0 if index == 0 else 38}">{html_escape(line)}</tspan>'
-            for index, line in enumerate(body_lines)
-        )
-        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
-  <!-- slide_id={slide_id} layout_tag=Statement-Bold visual_archetype=left-accent-board template_id=workbench-poc -->
-  <rect x="0" y="0" width="1280" height="720" fill="{background_color}"/>
-  <rect x="64" y="56" width="1152" height="608" fill="#FFFFFF" stroke="{primary_color}" stroke-width="1.5" opacity="0.18"/>
-  <rect x="64" y="56" width="14" height="608" fill="{accent_color}"/>
-  <text x="104" y="104" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="17" font-weight="600" opacity="0.72">工作台流程校验页</text>
-  <text x="104" y="182" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="58" font-weight="700">{headline}</text>
-  <text x="104" y="310" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="28" font-weight="400">
-{body_tspans}
-  </text>
-  <line x1="104" y1="564" x2="1178" y2="564" stroke="{primary_color}" stroke-width="2" opacity="0.14"/>
-  <text x="104" y="612" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="17" font-weight="400" opacity="0.68">
-    占位页，仅用于流程校验。
-  </text>
-</svg>
-'''
-    elif variant == 1:
-        body_tspans = "\n".join(
-            f'      <tspan x="104" dy="{0 if index == 0 else 34}">{html_escape(line)}</tspan>'
-            for index, line in enumerate(body_lines)
-        )
-        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
-  <!-- slide_id={slide_id} layout_tag=Two-Column-Insight visual_archetype=top-band-with-sidebar template_id=workbench-poc -->
-  <rect x="0" y="0" width="1280" height="720" fill="#FFFFFF"/>
-  <rect x="0" y="0" width="1280" height="176" fill="{primary_color}"/>
-  <text x="92" y="86" fill="#FFFFFF" font-family="Microsoft YaHei, Arial, sans-serif" font-size="16" font-weight="600" opacity="0.82">工作台流程校验页</text>
-  <text x="92" y="146" fill="#FFFFFF" font-family="Microsoft YaHei, Arial, sans-serif" font-size="54" font-weight="700">{headline}</text>
-  <rect x="78" y="228" width="760" height="372" fill="{background_color}" stroke="{primary_color}" stroke-width="1.2" opacity="0.96"/>
-  <text x="104" y="286" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="26" font-weight="400">
-{body_tspans}
-  </text>
-  <rect x="884" y="228" width="318" height="372" fill="#F2F7FF" stroke="{primary_color}" stroke-width="1.1"/>
-  <text x="912" y="286" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="21" font-weight="700">执行提示</text>
-  <text x="912" y="336" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">逐页交付</text>
-  <text x="912" y="372" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">单页检查</text>
-  <text x="912" y="408" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">最终导出</text>
-</svg>
-'''
-    else:
-        body_tspans = "\n".join(
-            f'      <tspan x="112" dy="{0 if index == 0 else 36}">{html_escape(line)}</tspan>'
-            for index, line in enumerate(body_lines)
-        )
-        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
-  <!-- slide_id={slide_id} layout_tag=Focus-Card visual_archetype=hero-card-right-focus template_id=workbench-poc -->
-  <rect x="0" y="0" width="1280" height="720" fill="{background_color}"/>
-  <circle cx="1110" cy="96" r="168" fill="{accent_color}" opacity="0.14"/>
-  <rect x="72" y="72" width="700" height="576" fill="#FFFFFF" stroke="{primary_color}" stroke-width="1.4"/>
-  <text x="112" y="124" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="17" font-weight="600" opacity="0.74">工作台流程校验页</text>
-  <text x="112" y="198" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="56" font-weight="700">{headline}</text>
-  <text x="112" y="318" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="27" font-weight="400">
-{body_tspans}
-  </text>
-  <rect x="820" y="170" width="380" height="420" fill="#FFFFFF" stroke="{primary_color}" stroke-width="1.2"/>
-  <text x="852" y="238" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="24" font-weight="700">闭环检查</text>
-  <line x1="852" y1="258" x2="1158" y2="258" stroke="{primary_color}" stroke-width="1.2" opacity="0.25"/>
-  <text x="852" y="304" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">1. 任务交接</text>
-  <text x="852" y="344" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">2. 页面预览</text>
-  <text x="852" y="384" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">3. 单页修复</text>
-  <text x="852" y="424" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">4. 导出归档</text>
-</svg>
-'''
-    output = slide_path(target, slide_id, "svg_output")
-    write_text(output, svg)
-    return output
-
-
 def load_slide_reviews_for_project(project_name: str) -> tuple[dict[str, Any], dict[int, dict[str, Any]], list[dict[str, Any]]]:
     store = task_store()
     task = store.get_task_by_project(project_name)
@@ -1876,7 +1870,6 @@ def build_project_status_slide_context(
     task_meta, reviews_by_slide, review_items = load_slide_reviews_for_project(name)
     task_title = str(task_meta.get("title") or status.get("title") or name)
     slides = enrich_slides_for_workbench(target, status.get("slides", []), reviews_by_slide=reviews_by_slide)
-    status["slides"] = slides
     return task_meta, task_title, slides, review_items
 
 
@@ -1937,6 +1930,7 @@ def project_status(name: str) -> dict:
         "task_id": str(task_meta.get("id") or ""),
         "task_title": task_title,
         "project_status": status.get("project_status", "project_created"),
+        "reconstruction": status.get("reconstruction", {}),
         "updated_at": status.get("updated_at", ""),
         "route_id": status.get("route_id", ""),
         "route_label": status.get("route_label", ""),
@@ -2187,6 +2181,41 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             status,
         )
 
+    def _check_request_body_size(self, path: str) -> bool:
+        raw_length = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError):
+            self.close_connection = True
+            self._json_error(
+                400, code="invalid-request", message="Invalid Content-Length header.",
+                context={"method": self.command, "path": path},
+            )
+            return False
+        if length < 0:
+            self.close_connection = True
+            self._json_error(
+                400, code="invalid-request", message="Invalid Content-Length header.",
+                context={"method": self.command, "path": path},
+            )
+            return False
+        if length > request_body_limit(path):
+            self.close_connection = True
+            self._json_error(
+                413, code="request-too-large", message="Request body exceeds the configured limit.",
+                context={"method": self.command, "path": path},
+            )
+            return False
+        return True
+
+    def do_HEAD(self) -> None:
+        self._request_id = next_request_id()
+        self.send_response(405)
+        self.send_header("Allow", "GET, POST, PATCH, DELETE")
+        self.send_header("Content-Length", "0")
+        self.send_header("X-Request-Id", self._request_id)
+        self.end_headers()
+
     def _page_event(
         self,
         *,
@@ -2224,15 +2253,17 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         self._request_id = next_request_id()
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if not self._check_request_body_size(path):
+            return
         try:
             if path == "/":
-                return self.serve_file(
-                    STATIC_DIR / "index.html",
-                    "text/html; charset=utf-8",
-                    cache_control="no-store, max-age=0",
-                )
-            if path.startswith("/static/"):
-                return self.serve_static(path)
+                return self.serve_dist(path)
+            if path in {"/next", "/next/"}:
+                self.send_response(307)
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if path.startswith("/api/workbench/"):
                 return self.handle_workbench_get(path)
             if path == "/api/templates":
@@ -2241,7 +2272,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 return self.handle_list_projects()
             if path.startswith("/api/projects/"):
                 return self.handle_project_get(path, parsed.query)
-            self._json_error(404, code="not-found", message="Not found", context={"method": "GET", "path": path})
+            if path == "/api" or path.startswith("/api/") or path == "/static" or path.startswith("/static/"):
+                self._json_error(404, code="not-found", message="Not found", context={"method": "GET", "path": path})
+                return
+            return self.serve_dist(path)
         except ValueError as exc:
             self._json_error(400, code="invalid-request", message=str(exc), context={"method": "GET", "path": path})
         except OSError as exc:
@@ -2253,6 +2287,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         self._request_id = next_request_id()
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if not self._check_request_body_size(path):
+            return
         try:
             if path == "/api/outline/generate":
                 return self.handle_outline_generate()
@@ -2278,6 +2314,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         self._request_id = next_request_id()
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if not self._check_request_body_size(path):
+            return
         try:
             if path.startswith("/api/workbench/"):
                 return self.handle_workbench_patch(path)
@@ -2295,6 +2333,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         self._request_id = next_request_id()
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+        if not self._check_request_body_size(path):
+            return
         try:
             if path.startswith("/api/workbench/"):
                 return self.handle_workbench_delete(path)
@@ -2341,12 +2381,25 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def serve_static(self, path: str) -> None:
-        rel = path.removeprefix("/static/").lstrip("/")
-        resolved = (STATIC_DIR / rel).resolve()
-        if STATIC_DIR.resolve() not in resolved.parents:
-            raise ValueError("Static path escapes static directory.")
-        self.serve_file(resolved, cache_control="no-store, max-age=0")
+    def serve_dist(self, path: str) -> None:
+        dist = (STATIC_DIR / "dist").resolve()
+        relative = path.replace("\\", "/").lstrip("/")
+        if relative:
+            candidate = (dist / relative).resolve()
+            if candidate != dist and dist not in candidate.parents:
+                self._json_error(404, code="not-found", message="Not found", context={"method": "GET", "path": path})
+                return
+            if candidate.is_file():
+                return self.serve_file(candidate, cache_control="no-store, max-age=0")
+            if relative == "assets" or relative.startswith("assets/") or Path(relative).suffix:
+                self._json_error(404, code="not-found", message="Not found", context={"method": "GET", "path": path})
+                return
+
+        index = (dist / "index.html").resolve()
+        if index == dist or dist not in index.parents or not index.is_file():
+            self._json_error(503, code="frontend-build-unavailable", message="Frontend build is unavailable; build workbench/static/dist first.", context={"method": "GET", "path": path})
+            return
+        self.serve_file(index, "text/html; charset=utf-8", cache_control="no-store, max-age=0")
 
     def handle_list_projects(self) -> None:
         json_response(self, ok("projects", data=collect_workbench_projects(PROJECTS_DIR)))
@@ -2361,6 +2414,24 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
 
     def handle_workbench_get(self, path: str) -> None:
         store = task_store()
+        upload_page = re.fullmatch(r"/api/workbench/reconstruction/uploads/([a-f0-9]{32})/pages/([1-9][0-9]*)", path)
+        if upload_page:
+            body, _ = read_visual_page(upload_page.group(1), int(upload_page.group(2)), WORKBENCH_UPLOADS_DIR)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/workbench/reconstruction/model":
+            try:
+                config = visual_model_config()
+                data = {"available": supports_visual_input(config), "provider": "Gemini", "model": config.model}
+            except ValueError as exc:
+                data = {"available": False, "provider": "Gemini", "model": "", "message": str(exc)}
+            json_response(self, ok("visual model status", data=data))
+            return
         if path == "/api/workbench/session":
             json_response(self, ok("workbench session", data=task_session_payload(store)))
             return
@@ -2378,8 +2449,28 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             seed_connection_from_settings(CONNECTIONS_PATH, settings_path=GENERATION_SETTINGS_PATH)
             json_response(self, ok("workbench connections", data={"connections": list_connections(CONNECTIONS_PATH)}))
             return
+        if path in {"/api/workbench/connection-presets", "/api/workbench/provider-presets"}:
+            json_response(self, ok("workbench connection presets", data={"providers": provider_presets()}))
+            return
         if path == "/api/workbench/role-routing":
-            json_response(self, ok("workbench role routing", data={"roles": load_role_routing(ROLE_ROUTING_PATH)["roles"]}))
+            effective_roles = {}
+            for role in GENERATION_ROLES:
+                try:
+                    config = resolve_role_generation_config(role) or load_generation_config(GENERATION_SETTINGS_PATH)
+                    effective_roles[role] = {
+                        "provider": config.provider,
+                        "model": config.model,
+                        "api_key_configured": config.configured(),
+                    }
+                except ValueError:
+                    effective_roles[role] = {"error": "请检查所选连接、模型和密钥配置。"}
+            json_response(
+                self,
+                ok(
+                    "workbench role routing",
+                    data={"roles": load_role_routing(ROLE_ROUTING_PATH)["roles"], "effective_roles": effective_roles},
+                ),
+            )
             return
         connection_route = self.parse_connection_route(path)
         if connection_route is not None:
@@ -2431,6 +2522,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
 
     def handle_workbench_post(self, path: str) -> None:
         store = task_store()
+        if path == "/api/workbench/connections/probe":
+            result = probe_unsaved_connection(read_json_body(self))
+            json_response(self, ok("workbench unsaved connection probe finished", data={"result": result}))
+            return
         if path == "/api/workbench/connections":
             connection = create_connection(CONNECTIONS_PATH, read_json_body(self))
             json_response(self, ok("workbench connection created", data={"connection": connection}))
@@ -2457,6 +2552,98 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 return
             staged = stage_document_upload(filename, content_base64)
             json_response(self, ok("workbench upload staged", data=staged))
+            return
+        if path == "/api/workbench/reconstruction/uploads":
+            payload = read_json_body(self)
+            staged = stage_visual_upload(
+                str(payload.get("filename") or ""),
+                str(payload.get("content_base64") or ""),
+                WORKBENCH_UPLOADS_DIR,
+            )
+            json_response(self, ok("visual source staged", data=staged))
+            return
+        if path == "/api/workbench/reconstruction/start":
+            payload = read_json_body(self)
+            upload_id = str(payload.get("upload_id") or "")
+            upload_root, manifest = load_visual_upload(upload_id, WORKBENCH_UPLOADS_DIR)
+            config = visual_model_config()
+            mode = str(payload.get("mode") or "auto")
+            if mode not in {"auto", "editable_first", "fidelity_first"}:
+                raise ValueError("复刻模式无效，请重新选择。")
+            first_page = manifest["pages"][0]
+            canvas_format = canvas_format_for_frame(int(first_page["width_px"]), int(first_page["height_px"]))
+            slides: list[dict[str, Any]] = []
+            for page in manifest["pages"]:
+                page_no = int(page["page_no"])
+                width = int(page["width_px"])
+                height = int(page["height_px"])
+                if canvas_format_for_frame(width, height) != canvas_format:
+                    raise ValueError("多页素材包含不同页面比例，当前工作区要求同一份复刻材料使用统一画布比例。")
+                source_id = f"visual-page-{page_no:02d}"
+                title = f"第 {page_no} 页原图复刻"
+                slides.append({
+                    "id": page_no,
+                    "title": title,
+                    "body": "忠实复刻对应参考页中的事实、数字、状态、层级与关系。",
+                    "prompt": "根据对应原图复刻这一页。保留原文、数字、状态和关系，不新增业务结论。",
+                    "visual_intent": "重建参考页的视觉结构并保留可编辑文字与基本图形。",
+                    "source_refs": [source_id],
+                })
+            prompt = f"逐页复刻上传的 {len(slides)} 页视觉材料。保留事实和关系，生成可编辑幻灯片。"
+            task_payload = {
+                "raw_prompt": prompt,
+                "prompt": prompt,
+                "deck_type": "multi" if len(slides) > 1 else "single",
+                "page_count": len(slides),
+                "workflow_mode": "prompt_deck",
+                "scene": "report",
+                "style_profile": "consulting_blue",
+                "palette_id": "consulting_blue",
+                "polish_effort": "fast",
+                "template_mode": "free",
+                "canvas_format": canvas_format,
+                "source_inputs": [],
+            }
+            created = _tw_create_workbench_task(
+                task_payload,
+                content_plan={"status": "used", "deck_thesis": "参考材料逐页可编辑复刻", "slides": slides},
+            )
+            name = str(created.get("project") or "")
+            target = project_dir(name)
+            sources = copy_visual_sources(target, upload_root, manifest, mode)
+            status = load_status(target) or {}
+            status["reconstruction"] = {
+                "enabled": True,
+                "mode": mode,
+                "source_type": "visual_reference",
+                "provider": "google",
+                "model": config.model,
+                "source_filename": str(manifest.get("filename") or ""),
+            }
+            for item in status.get("slides", []):
+                if isinstance(item, dict):
+                    item["reconstruction_source_id"] = f"visual-page-{int(item.get('slide_id') or 0):02d}"
+                    item["reconstruction_status"] = "waiting"
+            save_status(target, status)
+            store = task_store()
+            title = Path(str(manifest.get("filename") or "图片复刻")).stem[:80] or "图片复刻"
+            task = store.create_task(
+                workflow_mode="prompt_deck",
+                title=title,
+                user_prompt=prompt,
+                project_name=name,
+                slide_count=len(slides),
+            )
+            store.activate_task(str(task["id"]))
+            json_response(self, ok("visual replica task created", project=name, data={
+                "project": name,
+                "task_id": task["id"],
+                "task_title": title,
+                "page_count": len(slides),
+                "provider": "Google Gemini",
+                "model": config.model,
+                "source_count": sources["page_count"],
+            }))
             return
         task_route = self.parse_task_route(path)
         if task_route is not None:
@@ -2559,6 +2746,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             json_response(self, fail("Not found"), 404)
             return
         name, slide_id, action = slide_route
+        if action == "svg-elements":
+            payload = read_json_body(self)
+            handle_slide_svg_elements(self, name, slide_id, payload)
+            return
         if action != "draft":
             json_response(self, fail("Not found"), 404)
             return
@@ -2621,7 +2812,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         """C13-A：只生成大纲（plan_rough_deck_content），不创建项目。"""
         payload = read_json_body(self)
         temporary_workspace: Path | None = None
-        planning_payload = payload
+        planning_payload = dict(payload)
+        planning_payload.pop("source_grounded_context", None)
+        planning_payload.pop("source_grounded_ids", None)
         try:
             if _is_document_outline_request(payload):
                 planning_payload, temporary_workspace = _prepare_temporary_outline_document_context(payload)
@@ -2632,19 +2825,21 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if content_plan.get("status") != "used":
             json_response(
                 self,
-                fail(content_plan.get("reason") or "大纲生成失败"),
+                fail(content_plan.get("reason") or "大纲生成失败", content_plan.get("failure_diagnostic")),
                 422,
             )
             return
         slides = content_plan.get("slides") or []
-        json_response(
-            self,
+        json_response(self,
             ok(
                 "outline generated",
                 data={
                     "deck_thesis": content_plan.get("deck_thesis") or "",
                     "slides": slides,
                     "page_count": len(slides),
+                    "claim_boundary_defaulted_count": int(
+                        content_plan.get("claim_boundary_defaulted_count") or 0
+                    ),
                 },
             ),
         )
@@ -2655,6 +2850,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         claim_boundary 为后端校验字段：沿用生成结果原值，前端不可修改。
         """
         payload = read_json_body(self)
+        payload.pop("source_grounded_context", None)
+        payload.pop("source_grounded_ids", None)
         store = task_store()
         raw_slides = payload.get("slides")
         if not isinstance(raw_slides, list) or not raw_slides:
@@ -2710,6 +2907,20 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             if document_context is None:
                 raise ValueError("Document outline confirmation requires prepared source materials.")
             payload["project_name"] = str(document_context["project_name"])
+            allowed_source_ids = {
+                str(item).strip()
+                for item in document_context.get("source_grounded_ids", [])
+                if str(item or "").strip()
+            }
+            for index, slide in enumerate(normalized_slides, start=1):
+                unknown_refs = [
+                    ref for ref in slide.get("source_refs", []) if ref not in allowed_source_ids
+                ]
+                if unknown_refs:
+                    raise ValueError(f"slides[{index}].source_refs contains unknown source id")
+        else:
+            for slide in normalized_slides:
+                slide["source_refs"] = []
         task_kwargs: dict[str, Any] = {
             "content_plan": {
                 "status": "used",
@@ -2761,6 +2972,23 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             name, slide_id, action = slide_route
             target = project_dir(name)
             slide_no = slide_no_for_identity(target, slide_id)
+            if action == "source":
+                try:
+                    source_doc = json.loads((target / "reconstruction_sources.json").read_text(encoding="utf-8"))
+                    source = source_doc.get("slides", {}).get(str(slide_id))
+                    if not isinstance(source, dict):
+                        raise ValueError("本页没有原始图片。")
+                    source_path = (target / str(source.get("relative_path") or "")).resolve()
+                    if target.resolve() not in source_path.parents or not source_path.is_file():
+                        raise ValueError("本页原始图片不可用。")
+                    body = source_path.read_bytes()
+                    if hashlib.sha256(body).hexdigest() != str(source.get("source_hash") or ""):
+                        raise ValueError("本页原始图片完整性校验失败。")
+                except (OSError, json.JSONDecodeError, ValueError) as exc:
+                    json_response(self, fail(str(exc)), 404)
+                    return
+                self.serve_file(source_path, "image/png", cache_control="private, max-age=300")
+                return
             if action == "svg":
                 svg = slide_path(target, slide_no, "svg_output")
                 if not svg.exists():
@@ -2794,6 +3022,45 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     payload={"source": "slide_html_preview_route", "bytes": svg.stat().st_size},
                 )
                 serve_slide_preview_html(self, name, slide_no, svg)
+                return
+            if action == "candidate":
+                status = load_status(target) or {}
+                slide = next((item for item in status.get("slides", []) if int(item.get("slide_id") or 0) == slide_id), {})
+                candidate = slide.get("candidate") if isinstance(slide, dict) else None
+                candidate_path = resolve_slide_candidate_path(target, candidate) if isinstance(candidate, dict) else None
+                if not candidate_path or not candidate_path.is_file():
+                    json_response(self, ok("slide candidate", name, {"slide_id": slide_id, "candidate": None}))
+                    return
+                official = slide_path(target, slide_no, "svg_output")
+                current_hash = hashlib.sha256(official.read_bytes()).hexdigest() if official.is_file() else ""
+                json_response(self, ok("slide candidate", name, {"slide_id": slide_id, "candidate": {
+                    "available": True,
+                    "stale": current_hash != str(candidate.get("base_hash") or ""),
+                    "generated_at": str(candidate.get("generated_at") or ""),
+                    "preview_path": f"/api/projects/{name}/slides/{slide_id}/candidate-preview",
+                }}))
+                return
+            if action == "candidate-preview":
+                status = load_status(target) or {}
+                slide = next((item for item in status.get("slides", []) if int(item.get("slide_id") or 0) == slide_id), {})
+                candidate = slide.get("candidate") if isinstance(slide, dict) else None
+                candidate_path = resolve_slide_candidate_path(target, candidate) if isinstance(candidate, dict) else None
+                if not candidate_path or not candidate_path.is_file():
+                    json_response(self, fail("候选版本不存在。"), 404)
+                    return
+                serve_slide_preview_html(self, name, slide_no, candidate_path)
+                return
+            if action == "svg-edit-state":
+                svg = slide_path(target, slide_no, "svg_output")
+                if not svg.is_file():
+                    json_response(self, fail("本页还没有可直接编辑的 SVG。"), 404)
+                    return
+                try:
+                    edit_state = svg_edit_state(svg.read_bytes())
+                except SvgDirectEditError as exc:
+                    self._json_error(422, code=exc.code, message=str(exc), context={"project": name, "slide_id": slide_id})
+                    return
+                json_response(self, ok("slide SVG edit state", name, {"slide_id": slide_id, **edit_state}))
                 return
             if action == "task":
                 task = target / "agent_tasks" / f"slide_{slide_no:02d}.md"
@@ -2935,7 +3202,13 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 json_response(self, fail("PPTX not generated yet. Please generate the PPT file first."), 404)
                 return
             delivery = project_status(name)
-            if delivery.get("delivery_approved") is not True:
+            review_required_downloadable = (
+                delivery.get("export", {}).get("status") == "review_required"
+                and delivery.get("delivery_status") == "downloadable_with_notes"
+                and delivery.get("artifact_created") is True
+                and delivery.get("delivery_blocked") is False
+            )
+            if delivery.get("delivery_approved") is not True and not review_required_downloadable:
                 blockers = [str(item) for item in delivery.get("hard_blockers") or []]
                 if "invalid-pptx" in blockers or delivery.get("artifact_created") is not True:
                     message = "PPTX is invalid or incomplete. Please regenerate the PPT file before downloading."
@@ -2964,12 +3237,36 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         slide_route = self.parse_slide_route(path)
         if slide_route is not None:
             name, slide_id, action = slide_route
+            if action == "reconstruct":
+                payload = read_json_body(self)
+                target = project_dir(name)
+                try:
+                    config = visual_model_config()
+                    source_doc = json.loads((target / "reconstruction_sources.json").read_text(encoding="utf-8"))
+                    source = source_doc.get("slides", {}).get(str(slide_id))
+                    if not isinstance(source, dict):
+                        raise ValueError("本页原始素材引用不存在。")
+                    source_bytes = (target / str(source.get("relative_path") or "")).read_bytes()
+                    if hashlib.sha256(source_bytes).hexdigest() != str(source.get("source_hash") or ""):
+                        raise ValueError("本页原始素材完整性校验失败。")
+                    mode = str(payload.get("mode") or source_doc.get("mode") or "auto")
+                    result = generate_visual_slide(name, target, slide_id, mode, source_bytes, config)
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ValueError("无法读取本页复刻素材或工程状态。") from exc
+                json_response(self, ok("visual slide reconstructed", project=name, data=result))
+                return
             if action == "qa":
                 handle_slide_qa(self, name, slide_id)
                 return
             if action == "auto-generate":
                 payload = read_json_body(self)
                 handle_slide_auto_generate(self, name, slide_id, payload)
+                return
+            if action == "candidate-accept":
+                handle_slide_candidate_accept(self, name, slide_id)
+                return
+            if action == "candidate-reject":
+                handle_slide_candidate_reject(self, name, slide_id)
                 return
             if action == "export-pptx":
                 handle_slide_export_pptx(self, name, slide_id)
@@ -3094,12 +3391,51 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 )
             json_response(self, ok("slide appended", project=name, data=result))
             return
+        if action == "reorder-slides":
+            target = project_dir(name)
+            payload = read_json_body(self)
+            slide_ids = payload.get("slide_ids")
+            if not isinstance(slide_ids, list) or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, str))
+                or not str(value).isdigit()
+                for value in slide_ids
+            ):
+                json_response(self, fail("slide_ids must be a complete list of stable slide IDs."), 400)
+                return
+            try:
+                slide_ids = [int(value) for value in slide_ids]
+            except (TypeError, ValueError):
+                json_response(self, fail("slide_ids must contain only integer stable slide IDs."), 400)
+                return
+            with project_structure_lock(name):
+                status = load_status(target) or build_initial_status_from_blueprint(name, target)
+                if is_true_single_page_workflow(status):
+                    json_response(self, fail("单页任务不能调整页面顺序。"), 409)
+                    return
+                busy = structure_mutation_busy_context(target, status)
+                if busy:
+                    self._json_error(
+                        409,
+                        code="page_structure_mutation_blocked",
+                        message="Page structure mutation is blocked while generation, QA or export is active.",
+                        context={"project": name, **busy},
+                        data=busy,
+                    )
+                    return
+                result = reorder_slides_in_project(target, slide_ids)
+            json_response(self, ok("slides reordered", project=name, data=result))
+            return
         if action == "placeholder-svg":
             handle_project_placeholder_svg(self, name)
             return
         if action == "auto-generate":
+            payload = read_json_body(self)
             target = project_dir(name)
             status = load_status(target) or build_initial_status_from_blueprint(name, target)
+            if "polish_effort" in payload:
+                from workbench.slide_generation_stages import normalize_polish_effort
+                status["polish_effort"] = normalize_polish_effort(payload["polish_effort"])
             status["generation_mode"] = "api_auto"
             save_status(target, status)
             slides = status.get("slides") if isinstance(status.get("slides"), list) else []
@@ -3112,8 +3448,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             ]
             generation_started_at = iso_now()
             generation_started_perf = time.perf_counter()
+            request_ids_by_slide: dict[int, Any] = {}
             for event_slide_id in event_slide_ids:
-                record_page_event_for_project(
+                requested_event = record_page_event_for_project(
                     name,
                     event_slide_id,
                     "slide_generate_requested",
@@ -3122,6 +3459,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     started_at=generation_started_at,
                     payload={"source": "project_auto_generate"},
                 )
+                request_ids_by_slide[event_slide_id] = requested_event.get("id")
                 record_page_event_for_project(
                     name,
                     event_slide_id,
@@ -3132,7 +3470,7 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     payload={"source": "project_auto_generate"},
                 )
             try:
-                result = auto_generate_project(name, project_dir(name), config=resolve_role_generation_config("svg_generation"))
+                result = auto_generate_project(name, project_dir(name), config=resolve_role_generation_config("svg_generation"), max_workers=payload.get("max_workers"))
             except ValueError as exc:
                 message = str(exc)
                 if "API key is not configured" in message:
@@ -3166,6 +3504,12 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                     )
                     return
                 raise
+            finally:
+                batch_records = drain_provider_request_records()
+                for event_slide_id, request_id in request_ids_by_slide.items():
+                    if request_id is None:
+                        continue
+                    record_provider_request_telemetry(name, event_slide_id, request_id, batch_records)
             generated_slides = {int(item) for item in result.get("generated_slides", [])}
             skipped_slides = {int(item) for item in result.get("skipped_slides", [])}
             failed_slides = {int(item) for item in result.get("failed_slides", [])}
@@ -3208,7 +3552,14 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             json_response(self, ok("auto generation completed", project=name, data=result))
             return
         if action == "qa":
-            qa = run_slide_qa(SlideQaRequest(project=name, slide_id=1, snapshots=True))
+            qa = run_slide_qa(
+                SlideQaRequest(
+                    project=name,
+                    slide_id=1,
+                    snapshots=True,
+                    project_path=project_path_override(name),
+                )
+            )
             result = {
                 "returncode": qa.returncode,
                 "stdout": qa.stdout,
@@ -3425,6 +3776,8 @@ set_project_writer_context(
     run_skill_command=run_skill_command,
     create_agent_task=create_agent_task,
     create_slide_task=create_slide_task,
+    # Resolve server dependencies per call to preserve existing monkeypatch points.
+    placeholder_svg_dependencies=lambda: (project_dir, read_blueprint, read_design_tokens, wrap_text, slide_path, write_text),
 )
 set_task_writer_context(
     require_non_empty=require_non_empty,
@@ -3450,20 +3803,42 @@ set_task_writer_context(
 
 def main() -> None:
     host, port = resolve_server_address()
-    server = ThreadingHTTPServer((host, port), WorkbenchHandler)
+    backend = resolve_http_backend()
+    httpd = ThreadingHTTPServer((host, port), WorkbenchHandler) if backend == "stdlib" else None
     pid_path_value = str(os.environ.get("WORKBENCH_PID_FILE") or "").strip()
     pid_path = Path(pid_path_value).resolve() if pid_path_value else None
-    if pid_path is not None:
-        write_server_pid_file(pid_path, os.getpid())
-    print(f"Single Page PPT Workbench listening on {host}:{port}")
-    print(f"Local access: http://localhost:{port}")
-    if host == "0.0.0.0":
-        print(f"LAN access: http://<this-computer-private-ip>:{port}")
-    try:
-        server.serve_forever()
-    finally:
-        server.server_close()
+    announced = False
+
+    def announce_ready() -> None:
+        nonlocal announced
         if pid_path is not None:
+            write_server_pid_file(pid_path, os.getpid())
+        print(f"Single Page PPT Workbench listening on {host}:{port}")
+        print(f"Local access: http://localhost:{port}")
+        if host == "0.0.0.0":
+            print(f"LAN access: http://<this-computer-private-ip>:{port}")
+        announced = True
+
+    try:
+        if httpd is not None:
+            announce_ready()
+            httpd.serve_forever()
+        else:
+            import uvicorn
+
+            from workbench.api.app import create_app
+
+            class ReadyServer(uvicorn.Server):
+                async def startup(self, sockets=None) -> None:
+                    await super().startup(sockets=sockets)
+                    if self.started:
+                        announce_ready()
+
+            ReadyServer(uvicorn.Config(create_app(), host=host, port=port, workers=1, reload=False)).run()
+    finally:
+        if httpd is not None:
+            httpd.server_close()
+        if announced and pid_path is not None:
             remove_server_pid_file(pid_path, os.getpid())
 
 

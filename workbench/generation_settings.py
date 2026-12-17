@@ -118,6 +118,7 @@ class GenerationConfig:
     base_url_source: str = "default"
     api_keys: tuple[str, ...] = ()
     progressive_visualization_enabled: bool = DEFAULT_PROGRESSIVE_VISUALIZATION_ENABLED
+    supports_vision: bool = False
 
     def configured(self) -> bool:
         return bool(self.effective_api_keys())
@@ -141,6 +142,7 @@ class GenerationConfig:
             "base_url": self.base_url,
             "base_url_source": self.base_url_source,
             "progressive_visualization_enabled": bool(self.progressive_visualization_enabled),
+            "supports_vision": bool(self.supports_vision),
         }
 
 
@@ -528,7 +530,27 @@ def update_generation_settings(payload: dict, settings_path: Path | None = None)
     api_key = str(payload.get("api_key") or "").strip()
     api_key_env = _normalize_env_var_name(str(payload.get("api_key_env") or ""))
     existing_api_key_env = _normalize_env_var_name(str(local.get(f"{provider}_api_key_env") or ""))
-    base_url = str(payload.get("base_url") or "").strip().rstrip("/")
+    provider_base_urls = {
+        "xiaomi": ("xiaomi_base_url", DEFAULT_XIAOMI_BASE_URL),
+        "siliconflow": ("siliconflow_base_url", DEFAULT_SILICONFLOW_BASE_URL),
+        "deepseek": ("deepseek_base_url", DEFAULT_DEEPSEEK_BASE_URL),
+    }
+    base_url_field, default_base_url = provider_base_urls.get(provider, ("", ""))
+    existing_base_url = str(local.get(base_url_field) or default_base_url).strip().rstrip("/") if base_url_field else ""
+    if "base_url" in payload:
+        base_url = str(payload.get("base_url") or "").strip().rstrip("/") or default_base_url
+    else:
+        base_url = existing_base_url
+    base_url_changed = bool(base_url_field and "base_url" in payload and base_url != existing_base_url)
+    old_or_new_base_is_custom = bool(
+        base_url_field
+        and (existing_base_url != default_base_url or base_url != default_base_url)
+    )
+    env_mode_changed = "api_key_env" in payload and api_key_env != existing_api_key_env
+    if base_url_changed and old_or_new_base_is_custom and not api_key and not env_mode_changed:
+        raise ValueError(
+            "修改自定义 Base URL 必须同时更新 API Key 或显式更改/解除 api_key_env，不能静默复用原环境变量。"
+        )
     progressive_visualization_enabled = _coerce_bool(
         payload.get("progressive_visualization_enabled"),
         _coerce_bool(local.get("progressive_visualization_enabled"), DEFAULT_PROGRESSIVE_VISUALIZATION_ENABLED),
@@ -547,6 +569,8 @@ def update_generation_settings(payload: dict, settings_path: Path | None = None)
         local[f"{provider}_api_key_env"] = api_key_env or default_env_name
     elif api_key_env:
         local[f"{provider}_api_key_env"] = api_key_env
+    elif "api_key_env" in payload:
+        local.pop(f"{provider}_api_key_env", None)
     elif existing_api_key_env:
         local[f"{provider}_api_key_env"] = existing_api_key_env
     if provider == "google":

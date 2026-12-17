@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from workbench.generation import load_generation_config
+from workbench.quality_policy import DRAFT_REVIEW_CODES
 from workbench.state import compute_project_status
 
 
@@ -218,6 +219,7 @@ def apply_finalize_evidence_to_export_state(
 
     if (
         current_export_exists
+        and export_state.get("status") != "review_required"
         and user_quality.get("can_download") is True
         and evidence.get("manual_review_required") is not True
         and evidence.get("delivery_blocked") is not True
@@ -236,6 +238,7 @@ def apply_finalize_evidence_to_export_state(
 
     if (
         current_export_exists
+        and export_state.get("status") != "review_required"
         and evidence.get("delivery_blocked") is False
         and evidence.get("manual_review_required") is False
         and evidence.get("last_finalize_fresh_qa") is True
@@ -353,6 +356,8 @@ def build_delivery_contract_state(status: dict[str, Any], readiness: dict[str, A
         add_once(hard_blockers, "project-has-no-pages")
     if real_svg_count <= 0:
         add_once(hard_blockers, "project-has-no-real-svg")
+    if readiness.get("real_generation_blocked"):
+        add_once(hard_blockers, "real-generation-required")
     if missing_slides := sorted(set(_positive_int_list(readiness.get("missing_slides"))) | set(placeholder_slides)):
         add_once(hard_blockers, "missing-slides")
     if placeholder_slides:
@@ -377,8 +382,26 @@ def build_delivery_contract_state(status: dict[str, Any], readiness: dict[str, A
         add_once(quality_notes, "qa-review-required")
     if evidence.get("manual_review_required") is True:
         add_once(quality_notes, "manual-review-required")
+    if export_status == "review_required" and artifact_created:
+        add_once(quality_notes, "export-review-required")
 
-    if not artifact_buildable and (not artifact_created or page_count_expected <= 0 or real_svg_count <= 0):
+    draft_codes = DRAFT_REVIEW_CODES
+    if failed_slides and all(
+        slide.get("has_svg") is True and slide.get("status") in {"qa_failed", "needs_regeneration"}
+        for slide in slides if isinstance(slide, dict) and slide.get("slide_id") in failed_slides
+    ):
+        draft_codes = draft_codes | {"failed-slides"}
+    draft_review = (
+        export_status == "review_required"
+        and export_state.get("fallback_used") is True
+        and artifact_buildable
+        and artifact_created
+        and not readiness.get("real_generation_blocked")
+        and not (set(hard_blockers) - draft_codes)
+    )
+    if draft_review:
+        delivery_status = "downloadable_with_notes"
+    elif not artifact_buildable and (not artifact_created or page_count_expected <= 0 or real_svg_count <= 0):
         delivery_status = "not_buildable"
     elif not artifact_created:
         delivery_status = "not_downloadable"
@@ -389,7 +412,7 @@ def build_delivery_contract_state(status: dict[str, Any], readiness: dict[str, A
     else:
         delivery_status = "quality_passed"
 
-    delivery_approved = delivery_status in {"downloadable_with_notes", "quality_passed"}
+    delivery_approved = delivery_status in {"downloadable_with_notes", "quality_passed"} and export_status != "review_required"
     manual_review_required = bool(quality_notes)
 
     return {
@@ -411,7 +434,7 @@ def build_delivery_contract_state(status: dict[str, Any], readiness: dict[str, A
         "delivery_approved": delivery_approved,
         "front_back_state_consistent": not bool(placeholder_slides or missing_slides),
         "manual_review_required": manual_review_required,
-        "delivery_blocked": not delivery_approved,
+        "delivery_blocked": delivery_status in {"not_buildable", "not_downloadable", "blocked"},
     }
 
 

@@ -10,6 +10,7 @@ This script provides a lightweight pre-export gate between State 3 and State 4:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import re
@@ -25,6 +26,7 @@ SCRIPT_DIR = ensure_scripts_path(Path(__file__))
 from canvas_context import CanvasContext, load_canvas_context  # noqa: E402
 from profile_policy import resolve_profile_policy  # noqa: E402
 from render_theme import visual_width  # noqa: E402
+from safe_area_profiles import DEFAULT_SAFE_AREA_PROFILE, safe_area_for_profile  # noqa: E402
 
 TEXT_TAGS = {"text", "tspan"}
 CONCLUSION_ANCHOR_RE = re.compile(r"(最终价值|最终结论|关键结论|结论：|Conclusion|Final Value)", re.IGNORECASE)
@@ -32,10 +34,6 @@ ENGINE_TITLE_RE = re.compile(r"(证明链引擎|追溯引擎|引擎|Engine|Proof
 TRANSLATE_RE = re.compile(
     r"translate\(\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))(?:[\s,]+([-+]?(?:\d+(?:\.\d+)?|\.\d+)))?\s*\)"
 )
-SAFE_AREA_PROFILES: dict[str, dict[str, float]] = {
-    "legacy": {"pad_x": 28.0, "pad_top": 28.0, "pad_bottom": 40.0},
-    "presentation": {"pad_x": 24.0, "pad_top": 24.0, "pad_bottom": 20.0},
-}
 QUALITY_MODES = ("dev-fast", "release-safe", "premium")
 @dataclass
 class LintFinding:
@@ -67,6 +65,7 @@ class TextBlock:
     bottom: float
     font_size: float
     lines: list[str]
+    column_right: float | None = None
 
 
 def local_name(tag: str) -> str:
@@ -112,6 +111,61 @@ def iter_text_elements_with_offsets(
 
 def emit(findings: list[LintFinding], severity: str, code: str, path: str, message: str) -> None:
     findings.append(LintFinding(severity, code, path, message))
+
+
+def _check_shape_geometry(root: ET.Element, svg_file: Path, canvas: CanvasContext, findings: list[LintFinding]) -> None:
+    """Check simple geometry only; skip transforms whose bounds cannot be resolved here."""
+    def walk(elem: ET.Element, dx: float = 0, dy: float = 0) -> None:
+        tag = local_name(elem.tag)
+        if tag in {"defs", "clipPath", "mask", "marker", "pattern", "symbol"} or elem.get("display") == "none" or elem.get("visibility") == "hidden":
+            return
+        transform = elem.get("transform", "")
+        if TRANSLATE_RE.sub("", transform).strip(" ,"):
+            return
+        tx, ty = parse_translate(transform)
+        dx, dy = dx + tx, dy + ty
+        try:
+            right = None
+            if tag == "rect":
+                x, width = float(elem.get("x", "0")), float(elem.get("width", "0"))
+                right = dx + x + width
+                if (math.isclose(x + dx, 0, abs_tol=2) and math.isclose(width, canvas.width, abs_tol=2)
+                        and math.isclose(float(elem.get("y", "0")) + dy, 0, abs_tol=2)
+                        and math.isclose(float(elem.get("height", "0")), canvas.height, abs_tol=2)):
+                    right = None  # full-canvas background
+            elif tag == "circle":
+                right = dx + float(elem.get("cx", "0")) + float(elem.get("r", "0"))
+            elif tag == "ellipse":
+                right = dx + float(elem.get("cx", "0")) + float(elem.get("rx", "0"))
+            elif tag == "line":
+                right = dx + max(float(elem.get("x1", "0")), float(elem.get("x2", "0")))
+            elif tag in {"polygon", "polyline"}:
+                nums = [float(v) for v in re.split(r"[\s,]+", elem.get("points", "").strip()) if v]
+                if len(nums) >= 4 and len(nums) % 2 == 0:
+                    points = list(zip(nums[::2], nums[1::2]))
+                    right = dx + max(x for x, _ in points)
+                    direction = elem.get("data-flow-direction")
+                    if tag == "polygon" and len(points) == 3 and direction in {"left-to-right", "bottom-to-top"}:
+                        axis = 0 if direction == "left-to-right" else 1
+                        for i in range(3):
+                            base = [points[j][axis] for j in range(3) if j != i]
+                            if math.isclose(base[0], base[1], abs_tol=0.01):
+                                tip = points[i][axis]
+                                if (direction == "left-to-right" and tip < base[0]) or (direction == "bottom-to-top" and tip > base[0]):
+                                    emit(findings, "error", "arrow-direction-reversed", str(svg_file), f"Marked {direction} arrowhead points in the opposite direction.")
+                                break
+                        else:
+                            other_axis = 1 - axis
+                            if any(math.isclose(points[(i + 1) % 3][other_axis], points[(i + 2) % 3][other_axis], abs_tol=0.01) for i in range(3)):
+                                emit(findings, "error", "arrow-direction-reversed", str(svg_file), f"Marked {direction} arrowhead points along the wrong axis.")
+            if right is not None and right > canvas.width + 2:
+                emit(findings, "error", "shape-outside-right", str(svg_file), f"{tag} extends to x={right:.1f}, beyond canvas width {canvas.width:g}.")
+        except ValueError:
+            pass  # percentages and malformed coordinates are not reliably measurable here
+        for child in elem:
+            walk(child, dx, dy)
+
+    walk(root)
 
 
 def _normalize_quality_mode(value: str | None) -> str:
@@ -193,28 +247,48 @@ def estimate_text_box(
     elem: ET.Element,
     offset_x: float = 0.0,
     offset_y: float = 0.0,
+    width_scale: float = 0.78,
 ) -> tuple[float, float, float, float] | None:
     tspans = [child for child in elem if local_name(child.tag) == "tspan"]
-    if tspans and any(any(child.get(attr) for attr in ("x", "y", "dy")) for child in tspans):
-        anchor = elem.get("text-anchor", "start")
-        inherited_font_size = number(elem.get("font-size"), 18)
+    if tspans:
         current_x = number(elem.get("x")) + offset_x
         current_y = number(elem.get("y")) + offset_y
         boxes: list[tuple[float, float, float, float]] = []
-        root_text = (elem.text or "").strip()
-        if root_text:
-            boxes.append(_estimate_text_fragment_box(root_text, current_x, current_y, inherited_font_size, anchor))
-        for child in tspans:
-            if child.get("x") is not None:
-                current_x = number(child.get("x")) + offset_x
-            if child.get("y") is not None:
-                current_y = number(child.get("y")) + offset_y
-            elif child.get("dy") is not None:
-                current_y += number(child.get("dy"))
-            font_size = number(child.get("font-size"), inherited_font_size)
-            child_text = (child.text or "").strip()
-            if child_text:
-                boxes.append(_estimate_text_fragment_box(child_text, current_x, current_y, font_size, anchor))
+        chunk: list[tuple[float, float, float, float]] = []
+        chunk_anchor = elem.get("text-anchor", "start")
+
+        def flush() -> None:
+            if chunk:
+                width = chunk[-1][2] - chunk[0][0]
+                shift = width / 2 if chunk_anchor == "middle" else width if chunk_anchor == "end" else 0
+                boxes.extend((x1 - shift, y1, x2 - shift, y2) for x1, y1, x2, y2 in chunk)
+                chunk.clear()
+
+        def append(text: str | None, size: float) -> None:
+            nonlocal current_x
+            if text and text.strip():
+                box = _estimate_text_fragment_box(text, current_x, current_y, size, "start", width_scale)
+                chunk.append(box)
+                current_x = box[2]
+
+        def walk(node: ET.Element, size: float, anchor: str) -> None:
+            nonlocal current_x, current_y, chunk_anchor
+            size = number(node.get("font-size"), size)
+            anchor = node.get("text-anchor", anchor)
+            if node is not elem and any(node.get(attr) is not None for attr in ("x", "y", "dx", "dy")):
+                flush()
+                current_x = number(node.get("x"), current_x - offset_x) + offset_x + number(node.get("dx"))
+                current_y = number(node.get("y"), current_y - offset_y) + offset_y + number(node.get("dy"))
+                chunk_anchor = anchor
+            append(node.text, size)
+            for child in node:
+                if local_name(child.tag) == "tspan":
+                    walk(child, size, anchor)
+                # A tail belongs to its parent, including that parent's font size.
+                append(child.tail, size)
+
+        walk(elem, number(elem.get("font-size"), 18), chunk_anchor)
+        flush()
         if boxes:
             return (
                 min(box[0] for box in boxes),
@@ -231,7 +305,7 @@ def estimate_text_box(
     font_size = number(elem.get("font-size"), 18)
     anchor = elem.get("text-anchor", "start")
     # Keep text bbox estimation aligned with export-side conservative width math.
-    width = max(1.0, max(visual_width(line) * font_size * 0.78 for line in lines))
+    width = max(1.0, max(visual_width(line) * font_size * width_scale for line in lines))
     # Use tighter single-line vertical bounds so normal line stacks are not over-counted as overlaps.
     line_height = font_size * 0.84
     height = max(line_height, len(lines) * line_height)
@@ -245,14 +319,98 @@ def estimate_text_box(
     return left, top, left + width, top + height
 
 
+
+def _tighten_generated_title(title: ET.Element, size: float, shift: int) -> bool:
+    # shortcut: repair simple two-line titles only; transformed or mixed-size text needs layout-aware repair.
+    spans = list(title)
+    has_root_text = bool((title.text or "").strip())
+    if len(spans) != (1 if has_root_text else 2) or not 0 < shift <= 16:
+        return False
+    if any(node.get(key) is not None for node in title.iter() for key in (
+        "transform", "clip-path", "mask", "rotate", "textLength", "baseline-shift",
+    )):
+        return False
+    if any(local_name(span.tag) != "tspan" or len(span) or not (span.text or "").strip()
+           or (span.tail or "").strip() or span.get("font-size") is not None for span in spans):
+        return False
+    if number(title.get("font-size")) != size:
+        return False
+    last = spans[-1]
+    coordinate = "y" if last.get("y") is not None else "dy"
+    value = last.get(coordinate, "")
+    pixel_length = r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px)?"
+    if not re.fullmatch(pixel_length, value) or not re.fullmatch(pixel_length, title.get("y", "")):
+        return False
+    first_y = number(title.get("y"))
+    if not has_root_text:
+        first = spans[0]
+        if first.get("y", title.get("y")) != title.get("y") or first.get("dy", "0") not in {"0", "0px"}:
+            return False
+    if last.get("y") is not None and last.get("dy") is not None:
+        return False
+    new_position = number(value) - shift
+    if new_position - (first_y if coordinate == "y" else 0) < size:
+        return False
+    last.set(coordinate, f"{new_position:g}")
+    return True
+
+
+def validate_generated_headlines(root: ET.Element, *, repair_overlap: bool = False) -> bool:
+    """Apply the headline gate and return whether one bounded correction was made."""
+    view_box = [number(value) for value in re.split(r"[\s,]+", root.get("viewBox", "0 0 1280 720").strip())]
+    left, top, width, height = view_box
+    parents = {child: parent for parent in root.iter() for child in parent}
+
+    def inherited(elem: ET.Element, key: str, default: str) -> str:
+        while elem is not None:
+            if elem.get(key) is not None:
+                return elem.get(key)
+            elem = parents.get(elem)
+        return default
+
+    entries = []
+    for elem, dx, dy in iter_text_elements_with_offsets(root):
+        # Measure a copy so inherited typography never changes the generated SVG.
+        measured = copy.deepcopy(elem)
+        measured.set("font-size", inherited(elem, "font-size", "18"))
+        measured.set("text-anchor", inherited(elem, "text-anchor", "start"))
+        box = estimate_text_box(measured, dx, dy, width_scale=1.0)
+        if box:
+            entries.append((elem, max(number(inherited(node, "font-size", "18")) for node in elem.iter()), box))
+    for index, (elem, size, box) in enumerate(entries):
+        if size < 34 or box[1] > top + height / 4:
+            continue
+        if box[0] < left or box[1] < top or box[2] > left + width or box[3] > top + height:
+            raise ValueError("标题排版越界：请保留文字和字号，使用显式换行并预留标题区。")
+        for other_index, (_, _, other) in enumerate(entries):
+            if (
+                other_index != index
+                and min(box[2], other[2]) - max(box[0], other[0]) > 6
+                and min(box[3], other[3]) - max(box[1], other[1]) > 4
+            ):
+                message = "标题与其他文字重叠：请为多行标题预留独立空间。"
+                if repair_overlap and parents.get(elem) is root and other[1] > box[1]:
+                    # Leave 2 px of clearance in the same estimate used by the gate.
+                    shift = math.ceil(box[3] - other[1] + 2)
+                    if _tighten_generated_title(elem, size, shift):
+                        try:
+                            validate_generated_headlines(root)
+                        except ValueError as exc:
+                            raise ValueError(message) from exc
+                        return True
+                raise ValueError(message)
+    return False
+
+
 def _estimate_text_fragment_box(
     text: str,
     x: float,
     y: float,
     font_size: float,
     anchor: str,
+    width_scale: float = 0.78,
 ) -> tuple[float, float, float, float]:
-    width = max(1.0, visual_width(text) * font_size * 0.78)
+    width = max(1.0, visual_width(text) * font_size * width_scale)
     top = y - font_size * 0.72
     height = font_size * 0.84
     if anchor == "middle":
@@ -450,6 +608,35 @@ def _check_copyfit_budget(
     for item in text_blocks:
         cx = (item.left + item.right) / 2
         cy = (item.top + item.bottom) / 2
+        matching_boxes = [
+            block["box"]
+            for block in blocks
+            if isinstance(block.get("box"), list)
+            and len(block["box"]) == 4
+            and _inside_box(cx, cy, block["box"])
+        ]
+        block_right_overflow = False
+        if len(matching_boxes) == 1:
+            box_x, _, box_width, _ = (float(value) for value in matching_boxes[0])
+            block_right = box_x + box_width
+            usable_right = block_right - 8.0
+            # Keep the established inset and tolerate font-estimation drift up to the box edge.
+            text_right = item.column_right if item.column_right is not None else item.right
+            overflow = text_right - usable_right
+            if overflow > max(8.0, item.font_size * 0.5):
+                block_right_overflow = True
+                metrics["overflow_risk_high_count"] += 1
+                emit(
+                    findings,
+                    _overflow_severity_for_mode("high", quality_mode),
+                    "overflow-risk-high",
+                    str(svg_file),
+                    (
+                        "Detected text extending past its uniquely assigned block right edge "
+                        f"(text_right={text_right:.1f}, usable_right={usable_right:.1f}, "
+                        f"block_right={block_right:.1f}, overflow={overflow:.1f})."
+                    ),
+                )
         for block in blocks:
             box = block.get("box")
             if not isinstance(box, list):
@@ -516,7 +703,7 @@ def _check_copyfit_budget(
                     line_units = visual_width(line)
                     narrow_ratio = line_units / max_units
                     narrow_risk = _classify_overflow_risk(narrow_ratio, profile)
-                    if narrow_risk:
+                    if narrow_risk and not block_right_overflow:
                         metrics[f"overflow_risk_{narrow_risk}_count"] += 1
                         emit(
                             findings,
@@ -537,7 +724,7 @@ def lint_svg_file(
     findings: list[LintFinding],
     canvas: CanvasContext,
     slide_plan_blocks: list[dict[str, Any]] | None = None,
-    safe_area_profile: str = "legacy",
+    safe_area_profile: str = DEFAULT_SAFE_AREA_PROFILE,
     safe_edge_whitelist: set[str] | None = None,
     profile: str = "presentation",
     quality_mode: str = "dev-fast",
@@ -582,7 +769,9 @@ def lint_svg_file(
             f"Expected viewBox {canvas.viewbox!r}, got {view_box!r}.",
         )
 
-    safe_profile = SAFE_AREA_PROFILES.get(safe_area_profile, SAFE_AREA_PROFILES["legacy"])
+    _check_shape_geometry(root, svg_file, canvas, findings)
+
+    safe_profile = safe_area_for_profile(safe_area_profile)
     safe_left = canvas.safe_x - safe_profile["pad_x"]
     safe_right = canvas.safe_x + canvas.safe_w + safe_profile["pad_x"]
     safe_top = canvas.safe_y - safe_profile["pad_top"]
@@ -593,12 +782,24 @@ def lint_svg_file(
         box = estimate_text_box(elem, offset_x, offset_y)
         if box is None:
             continue
+        column_box = estimate_text_box(elem, offset_x, offset_y, width_scale=1.0)
         lines = text_lines(elem)
         font_size = number(elem.get("font-size"), 18)
         x = number(elem.get("x")) + offset_x
         y = number(elem.get("y")) + offset_y
         left, top, right, bottom = box
-        text_block = TextBlock(svg_file, x, y, left, top, right, bottom, font_size, lines)
+        text_block = TextBlock(
+            svg_file,
+            x,
+            y,
+            left,
+            top,
+            right,
+            bottom,
+            font_size,
+            lines,
+            column_box[2] if column_box else right,
+        )
         texts.append(text_block)
         metrics["text_nodes"] += 1
 
@@ -831,7 +1032,7 @@ def run_layout_lint(
     strict: bool = False,
     slide_id: int | None = None,
     quality_profile: str = "standard",
-    safe_area_profile: str = "legacy",
+    safe_area_profile: str = DEFAULT_SAFE_AREA_PROFILE,
     safe_edge_whitelist: set[str] | None = None,
     profile: str = "presentation",
     quality_mode: str = "dev-fast",
@@ -955,7 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--safe-area-profile",
         choices=("legacy", "presentation"),
-        default="legacy",
+        default=DEFAULT_SAFE_AREA_PROFILE,
         help="Safe-area warning profile. presentation is stricter near slide edges.",
     )
     parser.add_argument(

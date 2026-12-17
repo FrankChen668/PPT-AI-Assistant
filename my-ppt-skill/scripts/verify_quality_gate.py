@@ -146,6 +146,7 @@ def main() -> int:
         run_step("Unit and smoke tests", [sys.executable, "-m", "pytest", "-q"])
         run_step("Documentation quality checks", [sys.executable, "scripts/check_docs_quality.py"])
         run_step("Template layout index checks", [sys.executable, "scripts/validate_layouts_index.py"])
+        run_step("Codebase bloat check", [sys.executable, "scripts/check_bloat.py"])
         with tempfile.TemporaryDirectory(prefix="quality_gate_") as tmp:
             sandbox = Path(tmp)
             demo_project = sandbox / "ai-trends-demo"

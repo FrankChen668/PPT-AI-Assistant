@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .svg_fragments import esc, pick_color
+from .svg_fragments import esc, format_data_value, pick_color
 
 
 def render_bar_chart_fragment(
@@ -13,6 +13,7 @@ def render_bar_chart_fragment(
     height: int = 220,
     data_palette: tuple[str, ...] | list[str] = (),
     title: str | None = None,
+    unit: str = "",
 ) -> str:
     bars = [float(v) for v in values]
     names = [str(item) for item in labels]
@@ -45,6 +46,11 @@ def render_bar_chart_fragment(
         parts.append(
             f'<rect data-role="bar" x="{x:.2f}" y="{y:.2f}" width="{bar_w:.2f}" height="{bar_h:.2f}" '
             f'rx="3" fill="{color}"/>'
+        )
+        value_label = f"{format_data_value(value)}{unit}"
+        parts.append(
+            f'<text data-role="value" x="{x + (bar_w / 2):.2f}" y="{max(chart_top + 12, y - 6):.2f}" '
+            f'font-size="11" text-anchor="middle" fill="#344054">{esc(value_label)}</text>'
         )
         parts.append(
             f'<text x="{x + (bar_w / 2):.2f}" y="{chart_bottom + 14:.2f}" '

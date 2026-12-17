@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 SOURCE_MANIFEST_NAME = "manifest.json"
 SOURCE_DIR_NAME = "sources"
@@ -29,6 +32,7 @@ SUPPORTED_EXTENSIONS = {
     ".xls": "spreadsheet",
     ".csv": "spreadsheet",
 }
+VISUAL_REFERENCE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 
 PRIMARY_CONVERTERS = {
     "document": "doc_to_md",
@@ -77,6 +81,13 @@ EVIDENCE_CUES = (
     "表",
 )
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*$")
+PLAIN_PAGE_HEADING_RE = re.compile(
+    r"^\s*(第\s*\d+\s*页(?:\s*[（(][^）)]*[）)])?)\s*[：:、]?\s*(.*?)\s*$"
+)
+PLAIN_TITLE_HEADING_RE = re.compile(r"^\s*标题\s*[：:]\s*(\S.*?)\s*$")
+PLAIN_NUMBERED_HEADING_RE = re.compile(
+    r"^\s*(?:(?:\d{1,2}[.、]\s+)|(?:[一二三四五六七八九十]+、\s*))(\S.*?)\s*$"
+)
 LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-*+]\s+|\d+\.\s+)(\S.*)$")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
@@ -109,10 +120,12 @@ def _project_cli_path(project_dir: Path) -> str:
 
 
 def _resolve_source_type(raw_type: str, original: str, markdown: str) -> str:
+    original_suffix = Path(original).suffix.lower()
+    if original_suffix in VISUAL_REFERENCE_EXTENSIONS:
+        return "visual_reference"
     candidate = raw_type.strip().lower()
     if candidate in {"document", "pdf", "text", "markdown", "spreadsheet", "url", "file"}:
         return candidate
-    original_suffix = Path(original).suffix.lower()
     markdown_suffix = Path(markdown).suffix.lower()
     if original_suffix in SUPPORTED_EXTENSIONS:
         return SUPPORTED_EXTENSIONS[original_suffix]
@@ -152,13 +165,13 @@ def _scan_sources_dir(project_dir: Path) -> list[dict[str, Any]]:
         if path.name == SOURCE_MANIFEST_NAME:
             continue
         suffix = path.suffix.lower()
-        if suffix not in SUPPORTED_EXTENSIONS:
+        if suffix not in SUPPORTED_EXTENSIONS and suffix not in VISUAL_REFERENCE_EXTENSIONS:
             continue
         rel = path.relative_to(project_dir).as_posix()
         discovered.append(
             {
                 "id": f"file-{path.stem}",
-                "type": SUPPORTED_EXTENSIONS.get(suffix, "file"),
+                "type": "visual_reference" if suffix in VISUAL_REFERENCE_EXTENSIONS else SUPPORTED_EXTENSIONS[suffix],
                 "original": str(path),
                 "markdown": rel if suffix in {".md", ".markdown", ".txt"} else "",
             }
@@ -176,8 +189,16 @@ def _normalize_records(project_dir: Path) -> list[IntakeRecord]:
         original = str(row.get("original") or "").strip()
         markdown_rel = str(row.get("markdown") or "").strip()
         source_type = _resolve_source_type(str(row.get("type") or ""), original, markdown_rel)
-        primary = PRIMARY_CONVERTERS.get(source_type, PRIMARY_CONVERTERS["unknown"])
-        fallback = FALLBACK_CONVERTERS.get(source_type, FALLBACK_CONVERTERS["unknown"])
+        primary = (
+            ""
+            if source_type == "visual_reference"
+            else PRIMARY_CONVERTERS.get(source_type, PRIMARY_CONVERTERS["unknown"])
+        )
+        fallback = (
+            ""
+            if source_type == "visual_reference"
+            else FALLBACK_CONVERTERS.get(source_type, FALLBACK_CONVERTERS["unknown"])
+        )
         normalized.append(
             IntakeRecord(
                 source_id=source_id,
@@ -195,13 +216,26 @@ def _iter_lines(text: str) -> list[str]:
     return [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
 
 
-def _extract_sections(text: str) -> list[dict[str, Any]]:
+def _extract_sections(text: str, *, include_plain_text_headings: bool = False) -> list[dict[str, Any]]:
     sections: list[dict[str, Any]] = []
     for line in _iter_lines(text):
         match = HEADING_RE.match(line)
-        if not match:
-            continue
-        heading = match.group(1).strip()
+        heading = match.group(1).strip() if match else ""
+        if not heading and include_plain_text_headings:
+            page_match = PLAIN_PAGE_HEADING_RE.match(line)
+            if page_match:
+                heading = (page_match.group(2) or page_match.group(1)).strip()
+            else:
+                title_match = PLAIN_TITLE_HEADING_RE.match(line)
+                if title_match:
+                    heading = title_match.group(1).strip()
+                else:
+                    numbered_match = PLAIN_NUMBERED_HEADING_RE.match(line)
+                    if numbered_match:
+                        candidate = numbered_match.group(1).strip()
+                        # shortcut: numbered titles over 80 chars are skipped; revisit if long headings become common.
+                        if len(candidate) <= 80 and not candidate.endswith(("。", "！", "？", "；", ";")):
+                            heading = candidate
         if heading:
             sections.append({"title": heading})
     return sections
@@ -242,11 +276,51 @@ def _count_list_items(text: str) -> int:
     return count
 
 
-def _extract_tables(text: str) -> list[dict[str, Any]]:
-    table_lines = [line for line in _iter_lines(text) if line.count("|") >= 2]
-    if not table_lines:
-        return []
-    return [{"line": idx + 1, "preview": line[:120]} for idx, line in enumerate(table_lines[:16])]
+def _extract_markdown_structure(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    tables: list[dict[str, Any]] = []
+    fragments: list[dict[str, Any]] = []
+    lines = text.split("\n")
+    fence = None
+    fence_start = 0
+    for index, line in enumerate(lines):
+        match = FENCE_RE.match(line)
+        if not match:
+            continue
+        marker = match.group(1)
+        if fence is None:
+            fence, fence_start = marker, index
+        elif marker[0] == fence[0] and len(marker) >= len(fence) and not match.group(2).strip():
+            fragments.append({"line": fence_start + 1, "text": "\n".join(lines[fence_start:index + 1])})
+            lines[fence_start:index + 1] = [""] * (index + 1 - fence_start)
+            fence = None
+    if fence is not None:
+        fragments.append({"line": fence_start + 1, "text": "\n".join(lines[fence_start:])})
+        lines[fence_start:] = [""] * (len(lines) - fence_start)
+
+    def cells(line: str) -> list[str]:
+        return re.split(r"(?<!\\)\|", line.strip().removeprefix("|").removesuffix("|"))
+
+    index = 1
+    while index < len(lines):
+        header, separator = lines[index - 1:index + 1]
+        columns = cells(separator)
+        if (
+            "|" not in separator
+            or "|" not in header
+            or len(cells(header)) != len(columns)
+            or not all(re.fullmatch(r"\s*:?-+:?\s*", col) for col in columns)
+        ):
+            index += 1
+            continue
+        rows = []
+        table = {"line": index, "preview": header, "header": header, "separator": separator, "rows": rows}
+        index += 1
+        while index < len(lines) and re.search(r"(?<!\\)\|", lines[index]) and not HEADING_RE.match(lines[index]):
+            rows.append({"line": index + 1, "text": lines[index]})
+            index += 1
+        tables.append(table)
+        index += 1
+    return tables, fragments
 
 
 def _extract_claims(text: str) -> list[str]:
@@ -258,7 +332,7 @@ def _extract_claims(text: str) -> list[str]:
         lowered = stripped.lower()
         if any(cue in stripped for cue in CLAIM_CUES) or any(cue in lowered for cue in CLAIM_CUES):
             claims.append(stripped)
-    return claims[:24]
+    return claims
 
 
 def _extract_evidence_refs(text: str) -> list[str]:
@@ -270,7 +344,7 @@ def _extract_evidence_refs(text: str) -> list[str]:
         lowered = stripped.lower()
         if any(cue in stripped for cue in EVIDENCE_CUES) or any(cue in lowered for cue in EVIDENCE_CUES):
             refs.append(stripped)
-    return refs[:24]
+    return refs
 
 
 def _extract_key_numbers(text: str) -> list[str]:
@@ -282,8 +356,6 @@ def _extract_key_numbers(text: str) -> list[str]:
             continue
         seen.add(item)
         unique.append(item)
-        if len(unique) >= 40:
-            break
     return unique
 
 
@@ -328,6 +400,55 @@ def _read_markdown(project_dir: Path, rel_path: str) -> str | None:
         return markdown_path.read_text(encoding="utf-8", errors="replace")
 
 
+def _visual_reference_manifest_record(
+    project_dir: Path,
+    record: IntakeRecord,
+) -> tuple[dict[str, Any], IntakeWarning | None]:
+    source_path = Path(record.original)
+    if not source_path.is_absolute():
+        source_path = project_dir / source_path
+
+    manifest_record: dict[str, Any] = {
+        "source_id": record.source_id,
+        "source_type": record.source_type,
+        "original": record.original,
+        "reference_only": True,
+    }
+    if not source_path.is_file():
+        manifest_record["status"] = "missing_source"
+        return manifest_record, IntakeWarning(
+            code="missing_visual_reference_source",
+            source_id=record.source_id,
+            message=f"Missing visual reference source `{record.original}`.",
+        )
+    if source_path.stat().st_size == 0:
+        manifest_record["status"] = "empty_source"
+        return manifest_record, IntakeWarning(
+            code="empty_visual_reference_source",
+            source_id=record.source_id,
+            message=f"Empty visual reference source `{record.original}`.",
+        )
+
+    expected_format = "PNG" if source_path.suffix.lower() == ".png" else "JPEG"
+    try:
+        with Image.open(source_path) as image:
+            if image.format != expected_format:
+                raise ValueError(f"Expected {expected_format}, found {image.format}.")
+            image.load()
+            width_px, height_px = image.size
+    except (EOFError, Image.DecompressionBombError, OSError, SyntaxError, ValueError):
+        manifest_record["status"] = "invalid_source"
+        return manifest_record, IntakeWarning(
+            code="invalid_visual_reference_source",
+            source_id=record.source_id,
+            message=f"Invalid {expected_format} visual reference source `{record.original}`.",
+        )
+
+    manifest_record["sha256"] = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    manifest_record["frame"] = {"width_px": int(width_px), "height_px": int(height_px)}
+    return manifest_record, None
+
+
 def _build_document_ir(
     project_dir: Path,
     records: list[IntakeRecord],
@@ -367,8 +488,11 @@ def _build_document_ir(
             )
             continue
 
-        sections = _extract_sections(markdown_text)
-        tables = _extract_tables(markdown_text)
+        sections = _extract_sections(
+            markdown_text,
+            include_plain_text_headings=record.source_type == "text",
+        )
+        tables, fragments = _extract_markdown_structure(markdown_text)
         claims = _extract_claims(markdown_text)
         evidence_refs = _extract_evidence_refs(markdown_text)
         key_numbers = _extract_key_numbers(markdown_text)
@@ -406,6 +530,7 @@ def _build_document_ir(
                 "markdown": record.markdown_rel,
                 "sections": sections,
                 "tables": tables,
+                "fragments": fragments,
                 "claims": claims,
                 "evidence_refs": evidence_refs,
                 "key_numbers": key_numbers,
@@ -432,15 +557,23 @@ def _build_document_ir(
     deck_score = int(round(sum(scores) / len(scores))) if scores else 0
     gate_passed = deck_score >= quality_threshold and all(row["status"] != "missing_markdown" for row in parse_rows)
 
+    summaries = {}
+    for key in ("sections", "claims", "evidence_refs"):
+        items = [item for src in ir_sources for item in src[key]]
+        summaries[key] = items[:120]
+        if len(items) > 120:
+            warnings.append(IntakeWarning(
+                code="ir_summary_truncated",
+                source_id="",
+                message=f"{key}: deck summary shows 120 of {len(items)} entries; full entries remain in sources.",
+            ))
     ir_payload = {
         "schema_version": 1,
         "project": _project_cli_path(project_dir),
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "quality_score": deck_score,
-        "sections": [item for src in ir_sources for item in src.get("sections", [])][:120],
-        "tables": [item for src in ir_sources for item in src.get("tables", [])][:120],
-        "claims": [item for src in ir_sources for item in src.get("claims", [])][:120],
-        "evidence_refs": [item for src in ir_sources for item in src.get("evidence_refs", [])][:120],
+        **summaries,
+        "tables": [item for src in ir_sources for item in src["tables"]],
         "warnings": [asdict_warning.code for asdict_warning in warnings],
         "sources": ir_sources,
     }
@@ -470,11 +603,22 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 def run_document_intake(project_dir: Path, *, quality_threshold: int = 55, strict_gate: bool = False) -> dict[str, Any]:
     project_dir = project_dir.resolve()
     records = _normalize_records(project_dir)
-    source_manifest_payload = {
-        "schema_version": 1,
-        "project": _project_cli_path(project_dir),
-        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "records": [
+    document_records: list[IntakeRecord] = []
+    source_manifest_records: list[dict[str, Any]] = []
+    visual_reference_warnings: list[IntakeWarning] = []
+    valid_visual_reference_count = 0
+    for record in records:
+        if record.source_type == "visual_reference":
+            manifest_record, warning = _visual_reference_manifest_record(project_dir, record)
+            source_manifest_records.append(manifest_record)
+            if warning is None:
+                valid_visual_reference_count += 1
+            else:
+                visual_reference_warnings.append(warning)
+            continue
+
+        document_records.append(record)
+        source_manifest_records.append(
             {
                 "source_id": record.source_id,
                 "source_type": record.source_type,
@@ -483,15 +627,33 @@ def run_document_intake(project_dir: Path, *, quality_threshold: int = 55, stric
                 "primary_converter": record.primary_converter,
                 "fallback_converter": record.fallback_converter,
             }
-            for record in records
-        ],
+        )
+
+    source_manifest_payload = {
+        "schema_version": 1,
+        "project": _project_cli_path(project_dir),
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "records": source_manifest_records,
     }
 
     document_ir, parse_report, _warnings = _build_document_ir(
         project_dir,
-        records,
+        document_records,
         quality_threshold=quality_threshold,
     )
+    parse_report["warnings"].extend(
+        {"code": warning.code, "source_id": warning.source_id, "message": warning.message}
+        for warning in visual_reference_warnings
+    )
+    document_parse_passed = bool(parse_report.get("gate_passed"))
+    visual_references_valid = not visual_reference_warnings
+    if document_records:
+        gate_passed = document_parse_passed and visual_references_valid
+    else:
+        gate_passed = valid_visual_reference_count > 0 and visual_references_valid
+    parse_report["gate_passed"] = gate_passed
+    parse_report["requires_risk_confirmation"] = not gate_passed
+
     _write_json(project_dir / OUTPUT_SOURCE_MANIFEST, source_manifest_payload)
     _write_json(project_dir / OUTPUT_DOCUMENT_IR, document_ir)
     _write_json(project_dir / OUTPUT_PARSE_REPORT, parse_report)

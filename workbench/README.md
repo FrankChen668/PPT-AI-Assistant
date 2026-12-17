@@ -12,6 +12,10 @@ Workbench is the local browser control panel for page-by-page AI PPT production.
 ## Start
 
 ```powershell
+# Node.js 24
+python -m pip install -r requirements-workbench.txt
+npm ci --prefix workbench/frontend
+npm --prefix workbench/frontend run build
 python -m workbench.healthcheck
 python start_workbench.py
 ```

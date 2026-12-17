@@ -37,8 +37,9 @@ python scripts/ppt_master/project_manager.py apply-template <project_path> <layo
 
 This section records the retirement boundary of the legacy tree
 `my-ppt-skill/templates/ppt-master/` (~6911 files). No file may be deleted based
-on this section: it is an audit record only. Any actual pruning requires
-separate owner confirmation (per repo `AGENTS.md` Owner 确认门).
+on this section: it is an audit record only. Any actual pruning must first belong
+to a currently valid `NEXT.md` Gate under the repo `AGENTS.md`; this audit never
+authorizes implementation by itself.
 
 ### Entrypoint check result (recorded, not weakened)
 
@@ -95,7 +96,7 @@ Audited by searching for `templates/ppt-master` across scripts, tests, and docs
   `README-LEGACY.md` are load-bearing for the mirror-drift allowlist and must not
   be removed without updating the checker.
 
-### Pruning candidates (audit-only; execution needs owner confirmation)
+### Pruning candidates (audit-only; execution needs a valid Gate)
 
 - The bulk mirrored legacy asset subtrees under `templates/ppt-master/`
   (`layouts/`, `charts/`, `icons/`) duplicate `ppt-ai-core/templates/*` and are
@@ -107,10 +108,10 @@ Audited by searching for `templates/ppt-master` across scripts, tests, and docs
   latter is actively read by `select_reference_templates.py` /
   `generate_art_direction.py`).
 
-### Owner and trigger conditions
+### Decision source and trigger conditions
 
-- Owner: product owner (per repo `AGENTS.md` Owner 确认门). Any deletion is a
-  separate, owner-confirmed change; this audit does not authorize it.
+- Any deletion is a separate bounded Change and requires a currently valid `NEXT.md` Gate. If the proposal changes product/architecture truth or long-term compatibility commitments, the Gate must preserve an explicit Owner decision source; Gate-internal HOW does not require repeated Owner confirmation.
+- This audit does not authorize deletion.
 - Trigger conditions for a future pruning proposal (all must hold):
   1. `check_template_entrypoints.py` still reports `scanned_bindings=0` (no
      project binds the legacy source), and no historical project needs
@@ -119,5 +120,5 @@ Audited by searching for `templates/ppt-master` across scripts, tests, and docs
      (`legacy_mirror_drift`, `duplicate_asset_growth`,
      `repo_hygiene.duplicate-asset-growth-trend`) are updated first so removal
      does not break the entrypoint gate.
-  3. Owner explicitly confirms scope, migration buffer, and rollback per
-     `docs/template-entrypoint-policy.md` §5–§7.
+  3. The authorized Gate explicitly freezes scope, migration buffer, rollback,
+     and the relevant conditions from `docs/template-entrypoint-policy.md` §5–§7.

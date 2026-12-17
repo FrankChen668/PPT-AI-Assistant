@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import json
+from html import escape as html_escape
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from workbench.formal_planning import apply_formal_planning_status, run_formal_planning
-from workbench.page_director import direct_page
-from workbench.prompt_intake import compact_for_blueprint, normalize_prompt_intake, normalize_submission_prompt
+from workbench.formal_planning import _skill_function, apply_formal_planning_status, run_formal_planning
+from workbench.page_director import OUTLINE_SEMANTIC_TYPES, direct_page, explicit_main_structure
+from workbench.prompt_intake import (
+    compact_for_blueprint,
+    make_user_task_title,
+    normalize_prompt_intake,
+    normalize_submission_prompt,
+)
 from workbench.rhythm_governor import govern_deck_rhythm
-from workbench.style_tokens import canonicalize_style_tokens
+from workbench.slide_generation_stages import normalize_polish_effort
+from workbench.style_tokens import canonicalize_style_tokens, read_design_tokens
 
 _CTX: dict = {}
 
@@ -85,6 +92,10 @@ def _create_slide_task(
     raise _context_not_ready("create_slide_task")
 
 
+def _placeholder_svg_dependencies() -> tuple[Callable[..., Any], ...]:
+    raise _context_not_ready("write_placeholder_svg")
+
+
 require_non_empty: Callable[[object, str], str] = _require_non_empty
 project_dir: Callable[[str], Path] = _project_dir
 template_binding_status: Callable[[Path], dict] = _template_binding_status
@@ -95,12 +106,39 @@ write_json: Callable[[Path, dict], None] = _write_json
 run_skill_command: Callable[[list[str]], dict] = _run_skill_command
 create_agent_task: Callable[..., str] = _create_agent_task
 create_slide_task: Callable[..., str] = _create_slide_task
+placeholder_svg_dependencies: Callable[[], tuple[Callable[..., Any], ...]] = _placeholder_svg_dependencies
 
-SCENES: set[str] = set()
+SCENES = {"report", "proposal", "product"}
+SCENES.update({"presales", "tender"})
 STYLE_PROFILES: set[str] = set()
 TEMPLATE_MODES: dict[str, dict[str, str]] = {}
 GENERATION_MODES: set[str] = set()
-SCENE_MAP: dict[str, dict[str, Any]] = {}
+SCENE_MAP = {
+    "report": {
+        "audience": "management reviewers",
+        "decision_goal": "understand progress, risks, and next actions",
+        "purpose": "项目汇报",
+        "quality_profile": "presentation",
+    },
+    "proposal": {
+        "audience": "executive decision makers and proposal reviewers",
+        "decision_goal": "evaluate solution value and approve next-stage action",
+        "purpose": "投标方案 / 售前汇报",
+        "quality_profile": "premium",
+    },
+    "product": {
+        "audience": "customers and internal product stakeholders",
+        "decision_goal": "understand product value, core capability, and adoption path",
+        "purpose": "产品介绍",
+        "quality_profile": "presentation",
+    },
+}
+SCENE_MAP.update(
+    {
+        "presales": {**SCENE_MAP["proposal"], "purpose": "售前交流"},
+        "tender": {**SCENE_MAP["proposal"], "purpose": "投标方案"},
+    }
+)
 STYLE_MAP: dict[str, dict[str, str]] = {}
 
 def set_context(**kwargs) -> None:
@@ -254,10 +292,8 @@ def split_prompt(prompt: str, count: int) -> list[dict[str, str]]:
     explicit_pages = split_explicit_pages(prompt)
     if explicit_pages:
         return explicit_pages
-    quoted = re.search(r"[“\"「](.+?)[”\"」]", clean)
-    topic = (quoted.group(1) if quoted else clean).strip()
-    topic = topic[:36] or "PPT 生成任务"
     if count == 1:
+        topic = make_user_task_title(prompt, fallback="PPT 生成任务")[:36]
         return [
             {
                 "title": topic,
@@ -294,6 +330,8 @@ def create_design_spec(
     route: dict | None = None,
     template_binding: dict | None = None,
     generation_mode: str = "api_auto",
+    palette_id: str | None = None,
+    canvas_format: str = "ppt169",
 ) -> str:
     route = route or {}
     template_binding = template_binding or {}
@@ -304,11 +342,12 @@ def create_design_spec(
     else:
         mode_assumptions = """- The workbench does not call a model API.
 - AI-authored SVG should be created by the Agent from agent_task.md."""
+    palette_line = f"- palette_id: {palette_id}\n" if palette_id else ""
     return f"""# Design Spec
-- canvas: ppt169
+- canvas: {canvas_format}
 - style: {style['style']}
 - style_profile: {style.get('style_profile', style['label'])}
-- primary_color: {style['primary_color']}
+{palette_line}- primary_color: {style['primary_color']}
 - accent_color: {style['accent_color']}
 - background_color: {style['background_color']}
 - card_bg: {style['card_bg']}
@@ -604,6 +643,7 @@ def _strategy_map_contract_content(content_fields: dict[str, str]) -> dict[str, 
 def _build_blueprint_slide(index: int, slide: dict[str, Any]) -> dict[str, object]:
     planning_source = _planning_source(slide)
     profile = infer_slide_profile(slide["title"], planning_source)
+    structure = explicit_main_structure(planning_source) or explicit_main_structure(str(slide.get("visual_intent") or ""))
     content_fields = build_blueprint_content_fields(slide["title"], slide["body"])
     planned_content = slide.get("content")
     if isinstance(planned_content, dict):
@@ -628,7 +668,9 @@ def _build_blueprint_slide(index: int, slide: dict[str, Any]) -> dict[str, objec
             or "Present the single most important message clearly and make the page review-ready."
         ),
         "page_type": "content",
-        "visual_page_type": str(profile.get("page_type") or "codex_companion_page"),
+        "visual_page_type": OUTLINE_SEMANTIC_TYPES.get(
+            structure, str(profile.get("page_type") or "codex_companion_page")
+        ),
         "content_density": str(profile.get("content_density") or "medium"),
         "features": profile.get("features")
         or {
@@ -641,7 +683,6 @@ def _build_blueprint_slide(index: int, slide: dict[str, Any]) -> dict[str, objec
         "layout_hint": str(profile.get("layout_hint") or "Statement-Bold"),
         "prompt": planning_source,
         "content": {
-            "eyebrow": "Codex Companion Workbench",
             **content_fields,
         },
     }
@@ -672,6 +713,7 @@ def _build_visual_plan_slide(
         title=content_fields["headline"] or slide["title"],
         prompt=planning_source,
         mode=workflow_mode,
+        visual_intent=str(slide.get("visual_intent") or ""),
     )
     visual_contract = {
         "scene_type": scene_type,
@@ -703,6 +745,26 @@ def _build_visual_plan_slide(
         "pre_authoring_checks": ["read design_spec.md", "read outline.md", "read blueprint.json"],
     }
     visual_contract.update(director["visual_contract_patch"])
+    evaluate_text_box_capacity = _skill_function("copyfit_contract", "evaluate_text_box_capacity")
+    text_capacity = {
+        "safety_margin": 0.12,
+        "boxes": {
+            "headline": evaluate_text_box_capacity(
+                content_fields["headline"] or slide["title"],
+                box_width_px=980,
+                font_size_px=50,
+                max_lines=2,
+                safety_margin=0.12,
+            ),
+            "body": evaluate_text_box_capacity(
+                content_fields["body"],
+                box_width_px=920,
+                font_size_px=24,
+                max_lines=6,
+                safety_margin=0.12,
+            ),
+        },
+    }
     return {
         "slide_id": index,
         "slide_no": index,
@@ -730,6 +792,8 @@ def _build_visual_plan_slide(
         "must_keep_claims": _must_keep_claims_from_content(content_fields),
         "rhythm_role": director["rhythm_role"],
         "argument_pattern": director["argument_pattern"],
+        "golden_reference": director["golden_reference"],
+        "text_capacity": text_capacity,
         "proof_objects": director["proof_objects"],
         "reference_slides": [],
         "variation_rule": director["variation_rule"],
@@ -858,9 +922,10 @@ def create_reference_pack(
     route: dict,
     template_binding: dict,
     visual_grammar_references: list[str] | None = None,
+    palette_id: str | None = None,
 ) -> dict:
     references = sorted({str(item) for item in (visual_grammar_references or []) if str(item).strip()})
-    return {
+    reference_pack = {
         "primary_template": None,
         "secondary_templates": [],
         "route_id": route.get("route_id"),
@@ -888,6 +953,14 @@ def create_reference_pack(
             }
         },
     }
+    if palette_id is not None:
+        reference_pack["execution_tokens"]["color_system"].update(
+            {key: style[key] for key in (
+                "primary_color", "accent_color", "background_color", "card_bg",
+                "text_color", "muted_color", "line_color",
+            )}
+        )
+    return reference_pack
 
 def create_slide_visual_plan(
     slides: list[dict[str, str]],
@@ -913,15 +986,25 @@ def write_project_files(name: str, payload: dict) -> dict:
     body = require_non_empty(normalize_submission_prompt(str(payload.get("slide_content") or "")), "slide_content")
     scene_key = str(payload.get("scene", "")).strip()
     style_key = str(payload.get("style_profile", "")).strip()
+    polish_effort = normalize_polish_effort(payload.get("polish_effort"))
+    palette_id = None
+    if "palette_id" in payload:
+        palette_id = str(payload.get("palette_id") or "").strip()
+        if palette_id not in STYLE_PROFILES:
+            raise ValueError("palette_id must be one of " + ", ".join(sorted(STYLE_PROFILES)) + ".")
     template_mode = str(payload.get("template_mode", "free") or "free").strip()
     generation_mode = "api_auto"
     if scene_key not in SCENES:
-        raise ValueError("scene must be one of report, proposal, product.")
+        raise ValueError("scene must be one of " + ", ".join(sorted(SCENES)) + ".")
     if style_key not in STYLE_PROFILES:
         raise ValueError("style_profile must be one of " + ", ".join(sorted(STYLE_PROFILES)) + ".")
     if template_mode not in TEMPLATE_MODES:
         raise ValueError("template_mode must be one of free, reference, reuse, strict_template.")
     page_count = int(payload.get("page_count", 1) or 1)
+    canvas_format = str(payload.get("canvas_format") or "ppt169").strip()
+    get_canvas_spec = _skill_function("config_registry", "get_canvas_spec")
+    if get_canvas_spec(canvas_format).key != canvas_format:
+        raise ValueError("canvas_format is not supported.")
     deck_type = str(payload.get("deck_type", "single") or "single")
     workflow_mode = normalize_workflow_mode(payload.get("workflow_mode"), deck_type)
     workflow_label_value = workflow_label(workflow_mode)
@@ -959,6 +1042,24 @@ def write_project_files(name: str, payload: dict) -> dict:
     scene = SCENE_MAP[scene_key]
     style = dict(STYLE_MAP[style_key])
     style["style_profile"] = style_key
+    if palette_id is not None:
+        palette = STYLE_MAP[palette_id]
+        for key in (
+            "primary_color", "accent_color", "background_color", "card_bg",
+            "text_color", "muted_color", "line_color",
+        ):
+            style[key] = palette[key]
+        if palette_id == "tech_dark":
+            style.update(card_bg="#111D2E", line_color="#334155")
+        if style_key == "consulting_blue":
+            style["style_goal"] = "consulting business page with clear hierarchy and restrained emphasis"
+        elif style_key == "tech_dark":
+            style["style_goal"] = "technology page with high contrast and structured evidence blocks"
+        elif style_key == "minimal_white":
+            style["style_goal"] = "minimal business page with quiet typography and strong readability"
+        else:
+            style["style_goal"] = "table-first consulting page with clear grouping and generous whitespace"
+            style["template_preference"] = "table-first consulting structure guidance only"
     target.mkdir(parents=True, exist_ok=True)
     for child in ("svg_output", "svg_final", "exports", "qa"):
         (target / child).mkdir(exist_ok=True)
@@ -966,7 +1067,7 @@ def write_project_files(name: str, payload: dict) -> dict:
     route = resolve_route(deck_type, style_key, template_mode, template_bound=bool(binding["bound"]))
     template_instruction = resolve_template_instruction(template_mode, binding)
     prompt_text = "\n".join(f"{slide['title']}\n{slide['body']}" for slide in normalized_slides)
-    canonical_style = canonicalize_style_tokens(style, prompt_text)
+    canonical_style = canonicalize_style_tokens(style, prompt_text if palette_id is None else "")
     visual_plan = create_slide_visual_plan(normalized_slides, generation_mode, workflow_mode)
     visual_grammar_references = [
         str((slide.get("page_prompt_pattern") or {}).get("pattern_id") or "")
@@ -985,6 +1086,8 @@ def write_project_files(name: str, payload: dict) -> dict:
             route=route,
             template_binding=binding,
             generation_mode=generation_mode,
+            palette_id=palette_id,
+            canvas_format=canvas_format,
         ),
     )
     write_text(
@@ -1010,6 +1113,7 @@ def write_project_files(name: str, payload: dict) -> dict:
             route,
             binding,
             visual_grammar_references=visual_grammar_references,
+            palette_id=palette_id,
         ),
     )
     write_json(target / "slide_visual_plan.json", visual_plan)
@@ -1041,6 +1145,7 @@ def write_project_files(name: str, payload: dict) -> dict:
             "workflow_mode": workflow_mode,
             "workflow_label": workflow_label_value,
             "generation_mode": generation_mode,
+            "polish_effort": polish_effort,
             "recommended_next_action": {
                 "key": "auto_generate",
                 "label": "自动生成第 1 页",
@@ -1101,3 +1206,115 @@ def write_project_files(name: str, payload: dict) -> dict:
         "workflow_label": workflow_label_value,
         "generation_mode": generation_mode,
     }
+
+
+def wrap_text(text: str, max_chars: int = 28, max_lines: int = 4) -> list[str]:
+    clean = " ".join(text.split())
+    lines: list[str] = []
+    current = ""
+    for char in clean:
+        current += char
+        if len(current) >= max_chars:
+            lines.append(current)
+            current = ""
+            if len(lines) >= max_lines:
+                break
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    return lines or [clean[:max_chars]]
+
+def write_placeholder_svg(name: str, slide_id: int = 1) -> Path:
+    project_dir, read_blueprint, read_design_tokens, wrap_text, slide_path, write_text = placeholder_svg_dependencies()
+    target = project_dir(name)
+    blueprint = read_blueprint(target)
+    slides = blueprint.get("slides")
+    if not isinstance(slides, list) or not slides:
+        raise ValueError("blueprint.json must contain at least one slide.")
+    if slide_id < 1 or slide_id > len(slides):
+        raise ValueError("slide id does not exist in blueprint.")
+    slide = slides[slide_id - 1]
+    content = slide.get("content", {}) if isinstance(slide, dict) else {}
+    title = str(content.get("headline") or content.get("statement") or slide.get("title") or "单页校验")
+    body = str(content.get("body") or content.get("support") or "")
+    title = re.sub(r"[A-Za-z][A-Za-z0-9\\-_/]*", "", title)
+    body = re.sub(r"[A-Za-z][A-Za-z0-9\\-_/]*", "", body)
+    title = " ".join(title.split()).strip(" -_") or "工作台流程校验"
+    body = " ".join(body.split()).strip()
+    tokens = read_design_tokens(target)
+    background_color = html_escape(tokens["background_color"])
+    primary_color = html_escape(tokens["primary_color"])
+    accent_color = html_escape(tokens["accent_color"])
+    text_color = html_escape(tokens["text_color"])
+    headline = html_escape(title)
+    body_lines = wrap_text(body, max_chars=30, max_lines=4)
+    variant = (slide_id - 1) % 3
+    if variant == 0:
+        body_tspans = "\n".join(
+            f'      <tspan x="104" dy="{0 if index == 0 else 38}">{html_escape(line)}</tspan>'
+            for index, line in enumerate(body_lines)
+        )
+        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <!-- slide_id={slide_id} layout_tag=Statement-Bold visual_archetype=left-accent-board template_id=workbench-poc -->
+  <rect x="0" y="0" width="1280" height="720" fill="{background_color}"/>
+  <rect x="64" y="56" width="1152" height="608" fill="#FFFFFF" stroke="{primary_color}" stroke-width="1.5" opacity="0.18"/>
+  <rect x="64" y="56" width="14" height="608" fill="{accent_color}"/>
+  <text x="104" y="104" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="17" font-weight="600" opacity="0.72">工作台流程校验页</text>
+  <text x="104" y="182" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="58" font-weight="700">{headline}</text>
+  <text x="104" y="310" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="28" font-weight="400">
+{body_tspans}
+  </text>
+  <line x1="104" y1="564" x2="1178" y2="564" stroke="{primary_color}" stroke-width="2" opacity="0.14"/>
+  <text x="104" y="612" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="17" font-weight="400" opacity="0.68">
+    占位页，仅用于流程校验。
+  </text>
+</svg>
+'''
+    elif variant == 1:
+        body_tspans = "\n".join(
+            f'      <tspan x="104" dy="{0 if index == 0 else 34}">{html_escape(line)}</tspan>'
+            for index, line in enumerate(body_lines)
+        )
+        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <!-- slide_id={slide_id} layout_tag=Two-Column-Insight visual_archetype=top-band-with-sidebar template_id=workbench-poc -->
+  <rect x="0" y="0" width="1280" height="720" fill="#FFFFFF"/>
+  <rect x="0" y="0" width="1280" height="176" fill="{primary_color}"/>
+  <text x="92" y="86" fill="#FFFFFF" font-family="Microsoft YaHei, Arial, sans-serif" font-size="16" font-weight="600" opacity="0.82">工作台流程校验页</text>
+  <text x="92" y="146" fill="#FFFFFF" font-family="Microsoft YaHei, Arial, sans-serif" font-size="54" font-weight="700">{headline}</text>
+  <rect x="78" y="228" width="760" height="372" fill="{background_color}" stroke="{primary_color}" stroke-width="1.2" opacity="0.96"/>
+  <text x="104" y="286" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="26" font-weight="400">
+{body_tspans}
+  </text>
+  <rect x="884" y="228" width="318" height="372" fill="#F2F7FF" stroke="{primary_color}" stroke-width="1.1"/>
+  <text x="912" y="286" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="21" font-weight="700">执行提示</text>
+  <text x="912" y="336" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">逐页交付</text>
+  <text x="912" y="372" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">单页检查</text>
+  <text x="912" y="408" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">最终导出</text>
+</svg>
+'''
+    else:
+        body_tspans = "\n".join(
+            f'      <tspan x="112" dy="{0 if index == 0 else 36}">{html_escape(line)}</tspan>'
+            for index, line in enumerate(body_lines)
+        )
+        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <!-- slide_id={slide_id} layout_tag=Focus-Card visual_archetype=hero-card-right-focus template_id=workbench-poc -->
+  <rect x="0" y="0" width="1280" height="720" fill="{background_color}"/>
+  <circle cx="1110" cy="96" r="168" fill="{accent_color}" opacity="0.14"/>
+  <rect x="72" y="72" width="700" height="576" fill="#FFFFFF" stroke="{primary_color}" stroke-width="1.4"/>
+  <text x="112" y="124" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="17" font-weight="600" opacity="0.74">工作台流程校验页</text>
+  <text x="112" y="198" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="56" font-weight="700">{headline}</text>
+  <text x="112" y="318" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="27" font-weight="400">
+{body_tspans}
+  </text>
+  <rect x="820" y="170" width="380" height="420" fill="#FFFFFF" stroke="{primary_color}" stroke-width="1.2"/>
+  <text x="852" y="238" fill="{primary_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="24" font-weight="700">闭环检查</text>
+  <line x1="852" y1="258" x2="1158" y2="258" stroke="{primary_color}" stroke-width="1.2" opacity="0.25"/>
+  <text x="852" y="304" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">1. 任务交接</text>
+  <text x="852" y="344" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">2. 页面预览</text>
+  <text x="852" y="384" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">3. 单页修复</text>
+  <text x="852" y="424" fill="{text_color}" font-family="Microsoft YaHei, Arial, sans-serif" font-size="18" font-weight="400">4. 导出归档</text>
+</svg>
+'''
+    output = slide_path(target, slide_id, "svg_output")
+    write_text(output, svg)
+    return output

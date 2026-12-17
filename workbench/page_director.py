@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 from typing import Any
 
 
@@ -9,11 +11,47 @@ DEFAULT_RULE: dict[str, Any] = {
     "keywords": (),
     "pattern_id": "default_consulting_board",
     "archetype": "conclusion-first evidence board",
-    "composition": "用结论先行的标题、3-4 个证据模块和底部 takeaway 保持清晰表达。",
+    "composition": "用结论先行的标题、原文支撑内容和清晰层次组织页面。",
     "must_answer_question": "这页希望决策者在 10 秒内记住什么判断？",
-    "proof_objects": ["核心判断", "证据块", "结论收束"],
     "avoid_repetition_with": [],
 }
+
+GOLDEN_ASSET_INDEX = Path(__file__).resolve().parents[1] / "my-ppt-skill" / "ppt-ai-core" / "templates" / "golden_assets_index.json"
+
+
+def load_golden_asset_index() -> dict[str, Any]:
+    payload = json.loads(GOLDEN_ASSET_INDEX.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("assets"), list) or not isinstance(payload.get("icons"), list):
+        raise ValueError("golden_assets_index.json must contain assets and icons arrays.")
+    return payload
+
+
+def select_golden_reference(relationship: str) -> dict[str, Any]:
+    for asset in load_golden_asset_index()["assets"]:
+        if isinstance(asset, dict) and relationship in asset.get("relationships", []):
+            return asset
+    raise ValueError(f"No golden layout reference for relationship: {relationship}")
+
+
+def select_golden_icons(relationship: str) -> list[dict[str, Any]]:
+    return [
+        icon for icon in load_golden_asset_index()["icons"]
+        if isinstance(icon, dict) and relationship in icon.get("relationships", [])
+    ]
+
+
+def _golden_relationship(text: str, page_type_hint: str, selected_archetype: str) -> str:
+    page_type = page_type_hint.lower()
+    semantic = f"{text} {selected_archetype}".lower()
+    if page_type == "cover" or any(term in semantic for term in ("封面", "cover page")):
+        return "cover"
+    if "comparison" in page_type or any(term in semantic for term in ("对比", "比较", "差异", "左右对照", "comparison")):
+        return "comparison"
+    if any(term in semantic for term in ("流程", "时间线", "里程碑", "步骤", "process", "timeline")):
+        return "process"
+    if any(term in semantic for term in ("架构", "分层", "层级", "体系", "组织", "hierarchy", "architecture")):
+        return "hierarchy"
+    return "data"
 
 PAGE_RULES: list[dict[str, Any]] = [
     {
@@ -32,9 +70,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         ),
         "pattern_id": "capability_core_map",
         "archetype": "capability core map with supporting domains",
-        "composition": "用中心能力核 + 周边能力域表达能力建设目标，说明系统、数据、供应商协同和运营机制如何共同形成可运行能力。",
-        "must_answer_question": "为什么本页强调建设一套可运行能力，而不是采购或交付单一系统？",
-        "proof_objects": ["中心能力核", "能力域", "运行机制"],
+        "composition": "用中心与周边分组组织原文已给对象，用连线表达原文已有支撑关系。",
+        "must_answer_question": "中心与周边的层次及原文已有关系是否清楚？",
         "avoid_repetition_with": ["pressure_to_upgrade", "proof_chain_map"],
     },
     {
@@ -42,9 +79,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("外部规则", "市场压力", "内部响应", "能力升级", "外部压力", "内部能力升级"),
         "pattern_id": "pressure_to_upgrade",
         "archetype": "left-pressure right-upgrade transformation map",
-        "composition": "左侧外部压力，右侧能力升级，用一方向转化路径表达业务响应。",
-        "must_answer_question": "外部压力如何具体转化为内部能力建设动作？",
-        "proof_objects": ["外部压力源", "内部升级动作", "转化路径"],
+        "composition": "用左右分区和单向连接表达原文已有的转化关系。",
+        "must_answer_question": "左右分区及原文已有的转化方向是否清楚？",
         "avoid_repetition_with": ["capability_core_map", "governance_columns"],
     },
     {
@@ -52,9 +88,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("UFLPA", "证明链", "上游材料", "成品", "可审计", "强迫劳动"),
         "pattern_id": "proof_chain_map",
         "archetype": "proof-chain penetration map",
-        "composition": "从成品到上游材料展开证明链对象，强调证据可验证和可审计。",
-        "must_answer_question": "如何证明从成品到上游材料的合规链条真实存在？",
-        "proof_objects": ["链路对象", "证据对象", "校验关系"],
+        "composition": "按原文已给对象与顺序绘制相连节点，连接含义以原文为依据。",
+        "must_answer_question": "节点、顺序和连接是否准确表达原文已有关系？",
         "avoid_repetition_with": ["lifecycle_extension_flow", "comparison_decision_matrix"],
     },
     {
@@ -62,9 +97,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("关键原材料", "碳足迹", "延伸", "欧洲方向", "强迫劳动"),
         "pattern_id": "lifecycle_extension_flow",
         "archetype": "lifecycle extension flow",
-        "composition": "按能力边界扩展顺序，表达从当前追溯范围向更高监管要求的延展路径。",
-        "must_answer_question": "追溯能力应按什么顺序扩展，才能满足欧洲方向要求？",
-        "proof_objects": ["当前能力边界", "扩展目标", "阶段路径"],
+        "composition": "按原文已给范围与顺序组织分区和连接。",
+        "must_answer_question": "分区边界和阅读顺序是否与原文一致？",
         "avoid_repetition_with": ["proof_chain_map", "governance_columns"],
     },
     {
@@ -72,9 +106,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("SEIA 101", "ISO 22095", "可验证", "可审计", "可管理", "标准"),
         "pattern_id": "governance_columns",
         "archetype": "governance columns board",
-        "composition": "多列治理结构承载标准条款、组织动作与审计输出。",
-        "must_answer_question": "标准要求如何落到可执行、可审计的治理动作？",
-        "proof_objects": ["标准要求", "治理动作", "审计输出"],
+        "composition": "用多列对齐结构组织原文内容，列数和标题均以原文信息为依据。",
+        "must_answer_question": "列间分组和阅读顺序是否清楚表达原文内容？",
         "avoid_repetition_with": ["pressure_to_upgrade", "responsibility_swimlane"],
     },
     {
@@ -82,9 +115,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("双业务", "储能", "动力", "单一产品链路", "不能采用单一", "多业务"),
         "pattern_id": "dual_business_traceability_map",
         "archetype": "dual-business traceability map",
-        "composition": "并列表达动力与储能业务差异，强调统一底座与差异化链路并存。",
-        "must_answer_question": "为什么双业务场景不能使用单一产品链路模型？",
-        "proof_objects": ["业务差异", "共性底座", "差异化链路"],
+        "composition": "用并列区域和清晰连接组织原文已有对象与关系。",
+        "must_answer_question": "并列区域及原文已有的共性与差异是否清楚？",
         "avoid_repetition_with": ["comparison_decision_matrix", "governance_columns"],
     },
     {
@@ -92,9 +124,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("三流", "物料流", "合同流", "资金流", "证据", "证据文件", "勾稽", "证明链"),
         "pattern_id": "three_flow_evidence_chain",
         "archetype": "three-flow evidence cross-check map",
-        "composition": "用物料流、合同流、资金流与证据文件构成交叉校验关系，底部收束为勾稽证明链。",
-        "must_answer_question": "三流与证据如何互相勾稽并形成可解释证明链？",
-        "proof_objects": ["物料流", "合同流", "资金流", "证据链"],
+        "composition": "用相连分组组织原文明示的对象与校验关系，分组和连线均以原文为依据。",
+        "must_answer_question": "分组与连线是否准确表达原文已有的校验关系？",
         "avoid_repetition_with": ["proof_chain_map", "supplier_penetration_chain"],
     },
     {
@@ -104,7 +135,6 @@ PAGE_RULES: list[dict[str, Any]] = [
         "archetype": "supplier hierarchy with source-backed cross-layer actions",
         "composition": "只按原文明示的供应商层级端点和跨层动作组织页面。",
         "must_answer_question": "原文明示的供应商层级端点之间发生了哪些跨层动作？",
-        "proof_objects": ["原文明示的层级端点", "原文明示的跨层动作"],
         "avoid_repetition_with": ["responsibility_swimlane", "three_flow_evidence_chain"],
     },
     {
@@ -112,9 +142,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("组织", "职责", "责任", "谁发起", "谁提供", "谁审核", "谁授权", "协同机制", "部门"),
         "pattern_id": "responsibility_swimlane",
         "archetype": "swimlane responsibility map",
-        "composition": "用责任泳道或责任矩阵说明谁发起、谁补资料、谁审核、谁推动供应商、谁授权发布。",
-        "must_answer_question": "多组织协同下如何明确责任边界与交接关系？",
-        "proof_objects": ["角色泳道", "职责动作", "协同接口"],
+        "composition": "用责任泳道或矩阵对齐原文已有角色与动作，交接连线以原文为依据。",
+        "must_answer_question": "泳道或矩阵是否清楚表达原文已有角色与动作的对应关系？",
         "avoid_repetition_with": ["governance_columns", "comparison_decision_matrix"],
     },
     {
@@ -122,9 +151,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("流程", "链路", "端到端", "触发", "处理", "输出", "闭环"),
         "pattern_id": "business_process_flow",
         "archetype": "horizontal process with optional swimlanes",
-        "composition": "用横向主流程承载关键动作，必要时叠加角色泳道，底部明确输出和闭环。",
-        "must_answer_question": "这条流程的关键触发、处理和输出是什么？",
-        "proof_objects": ["触发条件", "处理动作", "输出结果"],
+        "composition": "用横向节点和方向连接表达原文已有流程，节点及分组以原文为依据。",
+        "must_answer_question": "节点顺序与连接方向是否准确表达原文已有流程？",
         "avoid_repetition_with": ["roadmap_lane_milestones"],
     },
     {
@@ -132,9 +160,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("对比", "不同", "区别", "不等于", "A/B/C", "评价维度", "质量追溯", "合规追溯"),
         "pattern_id": "comparison_decision_matrix",
         "archetype": "comparison matrix with emphasized recommendation column",
-        "composition": "用对比矩阵区分对象、目标、使用方、输入和输出，并突出推荐或目标态列。",
-        "must_answer_question": "多种方案/路径的核心差异和推荐结论是什么？",
-        "proof_objects": ["对比维度", "差异项", "推荐结论"],
+        "composition": "用矩阵对齐原文已有对象和比较维度，通过视觉层次呈现原文已有差异。",
+        "must_answer_question": "矩阵行列与视觉层次是否清楚表达原文已有比较？",
         "avoid_repetition_with": ["capability_core_map", "dual_business_traceability_map"],
     },
     {
@@ -142,9 +169,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("可审查", "可协同", "可扩展", "可运营", "总结", "承接下章", "长期运行"),
         "pattern_id": "capability_loop_summary",
         "archetype": "four-capability loop with bottom transition bar",
-        "composition": "用四能力闭环围绕中心能力，底部用承接条连接下一章方案。",
-        "must_answer_question": "闭环能力如何支撑长期运行和后续章节承接？",
-        "proof_objects": ["中心能力", "四能力环", "承接条"],
+        "composition": "用中心与环形分组组织原文内容，连接和底部说明以原文为依据。",
+        "must_answer_question": "中心、环形分组与阅读顺序是否清楚表达原文已有关系？",
         "avoid_repetition_with": ["capability_core_map"],
     },
     {
@@ -152,9 +178,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("架构", "平台", "系统", "数据底座", "接口", "治理"),
         "pattern_id": "layered_architecture",
         "archetype": "layered architecture map",
-        "composition": "用分层架构表达用户、能力、数据、系统和治理边界。",
-        "must_answer_question": "平台架构分层如何支撑业务目标与治理边界？",
-        "proof_objects": ["分层对象", "边界关系", "能力承载"],
+        "composition": "按原文已有分层与边界组织页面，用连接表达原文已有关系。",
+        "must_answer_question": "层次、边界与连接是否准确表达原文内容？",
         "avoid_repetition_with": ["business_process_flow"],
     },
     {
@@ -162,9 +187,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("路线图", "阶段", "里程碑", "计划", "交付"),
         "pattern_id": "roadmap_lane_milestones",
         "archetype": "lane roadmap with milestones",
-        "composition": "用阶段泳道和里程碑说明目标、任务、交付物和风险控制。",
-        "must_answer_question": "分阶段里程碑如何保证交付与风险受控？",
-        "proof_objects": ["阶段目标", "里程碑", "风险控制"],
+        "composition": "按原文已有阶段和节点组织泳道与时间顺序。",
+        "must_answer_question": "阶段位置和阅读顺序是否与原文一致？",
         "avoid_repetition_with": ["business_process_flow"],
     },
     {
@@ -172,9 +196,8 @@ PAGE_RULES: list[dict[str, Any]] = [
         "keywords": ("风险", "应对", "治理", "责任机制", "升级"),
         "pattern_id": "risk_control_owner_matrix",
         "archetype": "risk-control-owner matrix",
-        "composition": "用风险、控制动作、责任方和升级机制形成可追踪治理表。",
-        "must_answer_question": "关键风险如何被控制并分配到明确 owner？",
-        "proof_objects": ["风险项", "控制动作", "责任 owner"],
+        "composition": "用矩阵对齐原文已给事项、动作和责任关系。",
+        "must_answer_question": "矩阵中的对应关系是否与原文一致？",
         "avoid_repetition_with": ["governance_columns"],
     },
 ]
@@ -187,7 +210,7 @@ CIRCLE_RULES: list[dict[str, Any]] = [
         "pattern_id": "dashboard_ring_component",
         "archetype": "dashboard_ring_component",
         "composition": "dashboard_ring_component",
-        "intent": "Use panels or a KPI tree as the primary structure, with 1-2 local ring metrics as dashboard components.",
+        "intent": "Use panels as the primary structure. Use source metrics for any local ring components, with labels and values from the source.",
         "anti_patterns": ["full-page circular hero", "turning the dashboard into a mechanism loop", "decorative ring charts"],
     },
     {
@@ -197,7 +220,7 @@ CIRCLE_RULES: list[dict[str, Any]] = [
         "pattern_id": "capability_loop_circle",
         "archetype": "capability_loop_circle",
         "composition": "capability_loop_circle",
-        "intent": "Use a center capability with an outer circular arrow path and four capability pillars to express repeatable operation.",
+        "intent": "Use a center with an outer circular path. Group only source items and show only source-supported connections.",
         "anti_patterns": ["fixed phase roadmap", "one-way process chain", "equal disconnected cards"],
     },
     {
@@ -207,7 +230,7 @@ CIRCLE_RULES: list[dict[str, Any]] = [
         "pattern_id": "capability_core_circle",
         "archetype": "capability_core_circle",
         "composition": "capability_core_circle",
-        "intent": "Use one filled center circle as the capability core, with four surrounding support domains and soft support connectors.",
+        "intent": "Use one filled center circle with surrounding source groups and source-supported connectors.",
         "anti_patterns": ["chronology", "workflow steps", "operational closure", "decorative center circle"],
     },
 ]
@@ -237,9 +260,8 @@ EXPLICIT_INTENT_RULES: tuple[dict[str, Any], ...] = (
         "terms": ("封面", "标题页"),
         "pattern_id": "explicit_cover_statement",
         "archetype": "report cover with dominant statement and restrained support line",
-        "composition": "Create a formal report cover: one dominant statement, one restrained subtitle, and a strong but clean background structure. Do not use equal cards.",
+        "composition": "Create a formal report cover with a dominant source title and restrained source support text. Use a clean background structure, not equal cards.",
         "must_answer_question": "这页是否一眼就是正式汇报封面，而不是内容流程页？",
-        "proof_objects": ["主标题判断", "副标题说明", "背景视觉锚点"],
         "avoid_repetition_with": ["business_process_flow", "default_consulting_board", "equal_card_grid"],
     },
     {
@@ -247,9 +269,8 @@ EXPLICIT_INTENT_RULES: tuple[dict[str, Any], ...] = (
         "terms": ("时间线", "路线时间线"),
         "pattern_id": "explicit_timeline",
         "archetype": "horizontal timeline with staged milestones",
-        "composition": "Use a timeline as the main structure. Show stages, order, and milestone meaning clearly. Avoid turning it into disconnected equal cards.",
-        "must_answer_question": "这页是否清楚表达阶段顺序和推进节奏？",
-        "proof_objects": ["阶段节点", "时间/顺序关系", "阶段结论"],
+        "composition": "Use a timeline as the main structure. Use only source stages, order, and labels. Avoid disconnected equal cards.",
+        "must_answer_question": "这页是否清楚表达原文已有阶段的顺序和推进节奏？",
         "avoid_repetition_with": ["business_process_flow", "equal_card_grid"],
     },
     {
@@ -257,9 +278,8 @@ EXPLICIT_INTENT_RULES: tuple[dict[str, Any], ...] = (
         "terms": ("数字重点页", "大数字", "突出数字", "突出三个数字", "关键数字"),
         "pattern_id": "explicit_number_focus",
         "archetype": "dominant big-number evidence page",
-        "composition": "Use large numbers as the main visual evidence. Give one clear hierarchy: main metric first, secondary metrics second, takeaway last. Avoid ordinary three-column card layouts.",
-        "must_answer_question": "这页是否先让人记住关键数字，而不是看到普通三列卡片？",
-        "proof_objects": ["主数字", "辅助数字", "结论解释"],
+        "composition": "Use source numbers as the main visual evidence with clear size hierarchy. Select labels and supporting text from the source. Avoid ordinary three-column card layouts.",
+        "must_answer_question": "这页是否先让人记住原文关键数字，而不是看到普通三列卡片？",
         "avoid_repetition_with": ["equal_card_grid", "default_consulting_board"],
     },
 )
@@ -275,6 +295,51 @@ FORBIDDEN_THREE_COLUMN_TERMS = (
 
 def _norm(text: object) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+DECLARED_STRUCTURE_NEGATIONS = ("不要", "禁止", "不得")
+# Only the proven declaration form counts: the marker, a colon, and a quoted value naming the
+# structure. A bare colon-delimited span is indistinguishable from prose (a colour instruction,
+# a note inside the on-screen copy) and must not be guessed into the page's authoritative fields.
+DECLARED_STRUCTURE_LINE = re.compile(
+    r"(?P<prefix>[^\n。]*?)主视觉结构[：:]\s*[“\"](?P<value>[^”\"\n]+)[”\"]"
+)
+# A colon after the marker means the user tried to declare a structure. If nothing was accepted,
+# the page silently loses the repair, so the attempt itself is recorded.
+DECLARED_STRUCTURE_ATTEMPT = re.compile(r"主视觉结构[：:]")
+
+# Source outline layout families, carried by the existing declared-structure field.
+OUTLINE_LAYOUTS = {
+    "A": "分层架构图与说明表",
+    "B": "功能四块清单与页眉功能编码",
+    "C": "勾稽收束图与一页结论",
+}
+OUTLINE_LAYOUT_TYPES = {
+    OUTLINE_LAYOUTS["A"]: ("architecture_layered", "layered_architecture"),
+    OUTLINE_LAYOUTS["B"]: ("function_checklist", "function_checklist"),
+    OUTLINE_LAYOUTS["C"]: ("reconciliation_summary", "reconciliation_summary"),
+}
+OUTLINE_SEMANTIC_TYPES = {
+    OUTLINE_LAYOUTS["B"]: "capability-map",
+    OUTLINE_LAYOUTS["C"]: "summary",
+}
+
+
+def explicit_main_structure(text: str) -> str:
+    """Read a user-declared page structure without letting nearby business keywords decide."""
+    declared: list[str] = []
+    for match in DECLARED_STRUCTURE_LINE.finditer(str(text or "")):
+        if any(term in match.group("prefix") for term in DECLARED_STRUCTURE_NEGATIONS):
+            continue
+        value = match.group("value").strip()
+        if any(term in value for term in DECLARED_STRUCTURE_NEGATIONS):
+            continue
+        declared.append(value)
+    distinct = list(dict.fromkeys(declared))
+    if len(distinct) != 1:
+        # Absent or ambiguous: the page keeps the existing path instead of a guessed structure.
+        return ""
+    return distinct[0]
 
 
 def _find_explicit_layout(text: str) -> tuple[str, str]:
@@ -540,11 +605,17 @@ def _user_constraints(text: str, explicit_layout: str) -> dict[str, Any]:
     }
 
 
-def direct_page(*, title: str, prompt: str, mode: str) -> dict[str, Any]:
+def direct_page(
+    *, title: str, prompt: str, mode: str, visual_intent: str = "", page_type_hint: str = ""
+) -> dict[str, Any]:
     text = _norm(f"{title}\n{prompt}")
     rule, hits, confidence = _best_rule(text)
     explicit_layout, explicit_archetype = _find_explicit_layout(_norm(prompt))
     explicit_intent = _find_explicit_intent(text)
+    declared_structure = explicit_main_structure(prompt) or explicit_main_structure(visual_intent)
+    if declared_structure:
+        # A structure the user names for the page body outranks any catalog inference.
+        explicit_layout = declared_structure
     constraints = _user_constraints(text, explicit_layout)
     forbidden_layout_terms = _detect_forbidden_layout_terms(text)
     if forbidden_layout_terms:
@@ -559,7 +630,8 @@ def direct_page(*, title: str, prompt: str, mode: str) -> dict[str, Any]:
     composition_intent = str(rule["composition"])
     composition_grammar = composition_intent
     must_answer_question = str(rule.get("must_answer_question") or DEFAULT_RULE["must_answer_question"])
-    proof_objects = list(rule.get("proof_objects") or DEFAULT_RULE["proof_objects"])
+    # Catalog roles describe layout; only source extraction may populate business objects.
+    proof_objects: list[str] = []
     avoid_repetition_with = list(rule.get("avoid_repetition_with") or [])
     conflicts: list[str] = []
 
@@ -572,7 +644,6 @@ def direct_page(*, title: str, prompt: str, mode: str) -> dict[str, Any]:
         hits = list(explicit_intent["hits"])
         confidence = 0.92
         must_answer_question = str(explicit_intent["must_answer_question"])
-        proof_objects = list(explicit_intent["proof_objects"])
         avoid_repetition_with = list(explicit_intent["avoid_repetition_with"])
         if str(rule["page_type"]) != page_type:
             conflicts.append(f"user_explicit_intent_overrode_{rule['page_type']}")
@@ -593,18 +664,34 @@ def direct_page(*, title: str, prompt: str, mode: str) -> dict[str, Any]:
         hits = list(circle["hits"])
         confidence = min(0.95, 0.58 + len(hits) * 0.08)
         must_answer_question = "该圆形语法是否承载了明确业务判断，而非装饰？"
-        proof_objects = ["中心能力", "外圈关系", "闭环/组件约束"]
         avoid_repetition_with = ["default_consulting_board", "comparison_decision_matrix"]
 
     if page_type == "supplier_penetration":
         composition_intent, proof_objects, must_answer_question = _supplier_contract(text)
         composition_grammar = composition_intent
 
+    if declared_structure:
+        # The user's own words name the composition, so they outrank inferred layout advice.
+        # Keep the page type and any source-extracted objects while replacing layout advice.
+        selected_archetype = declared_structure
+        composition_intent = declared_structure
+        composition_grammar = declared_structure
+        if declared_structure in OUTLINE_LAYOUT_TYPES:
+            page_type, pattern_id = OUTLINE_LAYOUT_TYPES[declared_structure]
+        circle = {**circle, "rule": None, "circle_role": "none"}
+        conflicts.append(f"user_declared_structure_overrode_{rule['page_type']}")
+    elif DECLARED_STRUCTURE_ATTEMPT.search(str(prompt or "")):
+        # The page asked for a structure in a form this rule does not accept. Record it instead of
+        # falling back silently, so the lost repair stays attributable.
+        conflicts.append("declared_structure_form_not_accepted")
+
     anti_patterns = ["generic business slide", "equal card grid by default", "prompt text on canvas"]
     if circle["rule"]:
         anti_patterns += list(circle["rule"]["anti_patterns"])
     if "three-column cards" in constraints.get("forbidden_layout_terms", []):
         anti_patterns += ["three-column cards", "ordinary equal card layout"]
+    golden_relationship = _golden_relationship(text, page_type_hint, selected_archetype)
+    golden_asset = select_golden_reference(golden_relationship)
     return {
         "circle_role": circle["circle_role"],
         "page_type_decision": {
@@ -625,6 +712,10 @@ def direct_page(*, title: str, prompt: str, mode: str) -> dict[str, Any]:
         "rhythm_role": page_type,
         "variation_rule": "Avoid repeating the same archetype on adjacent pages when mode is prompt_deck or document_deck.",
         "argument_pattern": pattern_id,
+        "golden_reference": {
+            "relationship": golden_relationship,
+            "asset_id": golden_asset["id"],
+        },
         "proof_objects": proof_objects,
         "page_prompt_pattern": {
             "pattern_id": pattern_id,

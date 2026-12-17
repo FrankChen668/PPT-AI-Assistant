@@ -16,7 +16,9 @@ Usage:
 """
 
 import argparse
+import hashlib
 import sys
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
@@ -236,15 +238,18 @@ def process_svg_images(
             # Crop
             cropped = crop_image_to_size(img, target_width, target_height, x_anchor, y_anchor)
             
-            # Generate output filename (keep original name, place in cropped directory)
-            output_filename = img_path.name
+            # Key the artifact by its encoded crop so placements cannot overwrite each other.
+            output_format = 'PNG' if img_path.suffix.lower() == '.png' else 'JPEG'
+            output_buffer = BytesIO()
+            save_options = {'optimize': True}
+            if output_format == 'JPEG':
+                save_options['quality'] = 90
+            cropped.save(output_buffer, output_format, **save_options)
+            output_bytes = output_buffer.getvalue()
+            crop_digest = hashlib.sha256(output_bytes).hexdigest()
+            output_filename = f"{img_path.stem}-{crop_digest}{img_path.suffix}"
             output_path = output_dir / output_filename
-            
-            # Save
-            if img_path.suffix.lower() == '.png':
-                cropped.save(output_path, 'PNG', optimize=True)
-            else:
-                cropped.save(output_path, 'JPEG', quality=90, optimize=True)
+            output_path.write_bytes(output_bytes)
             
             if verbose:
                 print(f"    [OK] {img_path.name}: {img.size} -> {target_width}x{target_height} "

@@ -224,6 +224,15 @@ def _path_axis_aligned_rect_bbox(raw: str | None) -> tuple[float, float, float, 
     def is_cmd(tok: str) -> bool:
         return len(tok) == 1 and tok.isalpha()
 
+    def read_numbers(start: int, count: int) -> list[float] | None:
+        chunk = tokens[start : start + count]
+        if len(chunk) != count or any(is_cmd(token) for token in chunk):
+            return None
+        try:
+            return [float(token) for token in chunk]
+        except ValueError:
+            return None
+
     while i < len(tokens):
         tok = tokens[i]
         if is_cmd(tok):
@@ -240,10 +249,10 @@ def _path_axis_aligned_rect_bbox(raw: str | None) -> tuple[float, float, float, 
             return None
 
         if cmd in {"M", "m"}:
-            if i + 1 >= len(tokens):
+            values = read_numbers(i, 2)
+            if values is None:
                 return None
-            x = float(tokens[i])
-            y = float(tokens[i + 1])
+            x, y = values
             if cmd == "m":
                 cx += x
                 cy += y
@@ -256,10 +265,10 @@ def _path_axis_aligned_rect_bbox(raw: str | None) -> tuple[float, float, float, 
             continue
 
         if cmd in {"L", "l"}:
-            if i + 1 >= len(tokens):
+            values = read_numbers(i, 2)
+            if values is None:
                 return None
-            x = float(tokens[i])
-            y = float(tokens[i + 1])
+            x, y = values
             if cmd == "l":
                 cx += x
                 cy += y
@@ -270,24 +279,31 @@ def _path_axis_aligned_rect_bbox(raw: str | None) -> tuple[float, float, float, 
             continue
 
         if cmd in {"H", "h"}:
-            x = float(tokens[i])
+            values = read_numbers(i, 1)
+            if values is None:
+                return None
+            x = values[0]
             cx = cx + x if cmd == "h" else x
             points.append((cx, cy))
             i += 1
             continue
 
         if cmd in {"V", "v"}:
-            y = float(tokens[i])
+            values = read_numbers(i, 1)
+            if values is None:
+                return None
+            y = values[0]
             cy = cy + y if cmd == "v" else y
             points.append((cx, cy))
             i += 1
             continue
 
         if cmd in {"A", "a"}:
-            if i + 6 >= len(tokens):
+            values = read_numbers(i, 7)
+            if values is None:
                 return None
-            x = float(tokens[i + 5])
-            y = float(tokens[i + 6])
+            x = values[5]
+            y = values[6]
             if cmd == "a":
                 cx += x
                 cy += y

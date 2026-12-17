@@ -22,6 +22,7 @@ class FinalizeRequest:
     strict: bool = True
     safe_area_profile: str = "presentation"
     snapshots: bool = True
+    project_path: Path | None = None
 
 
 @dataclass
@@ -79,10 +80,16 @@ def run_finalize(request: FinalizeRequest) -> FinalizeResult:
     if not request.project.strip():
         raise ValueError("project must be non-empty")
 
+    project_dir = (
+        request.project_path.resolve()
+        if request.project_path is not None
+        else (SKILL_DIR / "projects" / request.project).resolve()
+    )
+    project_arg = str(project_dir) if request.project_path is not None else f"projects/{request.project}"
     command = [
         sys.executable,
         "scripts/build_project.py",
-        f"projects/{request.project}",
+        project_arg,
         "--phase",
         "finalize",
         "--skip-render",
@@ -113,7 +120,6 @@ def run_finalize(request: FinalizeRequest) -> FinalizeResult:
 
     stdout = _tail(completed.stdout)
     stderr = _tail(completed.stderr)
-    project_dir = (SKILL_DIR / "projects" / request.project).resolve()
     manifest_path = (project_dir / "exports" / "manifest.json").resolve()
 
     pptx_candidate = (project_dir / "exports" / "output-native.pptx").resolve()

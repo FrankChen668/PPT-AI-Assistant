@@ -39,11 +39,15 @@ from design_spec_tokens import parse_data_palette, split_design_spec_lines  # no
 from layout_contracts import CORE_SLIDE_KEYS, layout_tags, required_content_keys, validate_content_shape  # noqa: E402
 from layout_renderers import LayoutRenderer  # noqa: E402
 from pipeline.design_token_guard import run_design_token_guard  # noqa: E402
+from pipeline.context_observability import incremental_context_profile  # noqa: E402
 from pipeline.qa_non_critical import run_snapshot_and_visual_checks  # noqa: E402
+from pipeline.reconstruction_assets import reconcile_native_pictures  # noqa: E402
 from pipeline.slide_budget import build_slide_budget  # noqa: E402
 from profile_policy import resolve_profile_policy  # noqa: E402
 from quality.json_contracts import load_json_object  # noqa: E402
+from quality.report_io import sha256_file  # noqa: E402
 from quality.reporting_outputs import write_reports as write_reports_output  # noqa: E402
+from quality.svg_source import choose_svg_dir  # noqa: E402
 from quality.warning_classification import (  # noqa: E402
     ASSET_NON_BLOCKING_WARNING_CODES,
     BUDGET_NON_BLOCKING_WARNING_CODES,
@@ -61,6 +65,7 @@ from quality.warning_classification import (  # noqa: E402
     normalize_quality_mode as _normalize_quality_mode,
 )
 from render_theme import Theme, visual_width  # noqa: E402
+from safe_area_profiles import DEFAULT_SAFE_AREA_PROFILE, safe_area_for_profile  # noqa: E402
 from svg_quality_checker import check_svg_file  # noqa: E402
 
 BAD_TAGS = {"script", "foreignObject"}
@@ -81,10 +86,6 @@ ICON_REF_ATTR_RE = re.compile(r"data-icon-ref\s*=\s*['\"]([A-Za-z0-9:_./-]+)['\"
 TRANSLATE_RE = re.compile(
     r"translate\(\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))(?:[\s,]+([-+]?(?:\d+(?:\.\d+)?|\.\d+)))?\s*\)"
 )
-SAFE_AREA_PROFILES: dict[str, dict[str, float]] = {
-    "legacy": {"pad_x": 32.0, "pad_top": 32.0, "pad_bottom": 48.0},
-    "presentation": {"pad_x": 24.0, "pad_top": 24.0, "pad_bottom": 20.0},
-}
 DEV_FAST_WARNING_TO_ADVISORY_CODES = {
     "style-over-cardization",
     "style-rhythm-monotony",
@@ -479,6 +480,8 @@ def _estimate_tokens_from_bytes(size_bytes: int) -> int:
 
 
 def _qa_context_profile(project_dir: Path, slide_id: int | None = None) -> dict[str, Any]:
+    if slide_id is not None:
+        return incremental_context_profile(project_dir, [slide_id], project_relative_path_fn=_project_relative_path)
     files: list[Path] = [
         project_dir / "design_spec.md",
         project_dir / "blueprint.json",
@@ -490,10 +493,7 @@ def _qa_context_profile(project_dir: Path, slide_id: int | None = None) -> dict[
     ]
     files.extend(path for path in optional if path.exists())
     svg_dir = project_dir / "svg_output"
-    if slide_id is not None:
-        files.append(svg_dir / f"slide_{slide_id:02d}.svg")
-    else:
-        files.extend(sorted(svg_dir.glob("slide_*.svg"))[:5])
+    files.extend(sorted(svg_dir.glob("slide_*.svg"))[:5])
     existing = [path for path in files if path.exists() and path.is_file()]
     total_bytes = sum(path.stat().st_size for path in existing)
     return {
@@ -2954,16 +2954,6 @@ def check_visual_contracts(
     return metrics
 
 
-def choose_svg_dir(project_dir: Path, requested: str | None) -> Path:
-    if requested:
-        return project_dir / requested
-    for name in ("svg_final", "svg_output"):
-        candidate = project_dir / name
-        if candidate.exists() and any(candidate.glob("slide_*.svg")):
-            return candidate
-    return project_dir / "svg_output"
-
-
 def choose_structural_contract_svg_dir(project_dir: Path, svg_dir: Path) -> Path:
     """Structural contract evidence lives in authoring SVGs before finalize strips custom attrs."""
     authoring_dir = project_dir / "svg_output"
@@ -3131,7 +3121,7 @@ def validate_svg_file(
     svg_file: Path,
     findings: list[Finding],
     canvas: CanvasContext,
-    safe_area_profile: str = "legacy",
+    safe_area_profile: str = DEFAULT_SAFE_AREA_PROFILE,
     slide_plan_blocks: list[dict[str, Any]] | None = None,
     safe_edge_whitelist: set[str] | None = None,
     profile: str = "presentation",
@@ -3174,7 +3164,7 @@ def validate_svg_file(
             f"Expected viewBox {canvas.viewbox!r}, got {view_box!r}.",
         )
 
-    safe_profile = SAFE_AREA_PROFILES.get(safe_area_profile, SAFE_AREA_PROFILES["legacy"])
+    safe_profile = safe_area_for_profile(safe_area_profile)
     safe_left = canvas.safe_x - safe_profile["pad_x"]
     safe_right = canvas.safe_x + canvas.safe_w + safe_profile["pad_x"]
     safe_top = canvas.safe_y - safe_profile["pad_top"]
@@ -3187,8 +3177,26 @@ def validate_svg_file(
             metrics["unsupported_nodes"] += 1
             emit(findings, "error", "unsupported-svg-node", str(svg_file), f"Unsupported SVG node: <{tag}>.")
 
+    parent_by_child = {child: parent for parent in root.iter() for child in parent}
     for elem, offset_x, offset_y in iter_text_elements_with_offsets(root):
         metrics["texts"] += 1
+        visible_copy = "".join(elem.itertext())
+        if re.search(r"禁止说|禁止出现|上屏口径|写作提示", re.sub(r"\s+", "", visible_copy)):
+            node = elem
+            while node is not None:
+                if (
+                    local_name(node.tag) in {"defs", "symbol", "metadata", "title", "desc", "clipPath", "mask"}
+                    or node.get("display") == "none"
+                    or node.get("visibility") in {"hidden", "collapse"}
+                    or node.get("opacity") == "0"
+                    or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0)\s*(?:;|$)", node.get("style", ""))
+                ):
+                    break
+                node = parent_by_child.get(node)
+            if node is None:
+                excerpt = " ".join(visible_copy.split())
+                emit(findings, "warning", "svg-writing-instruction-visible", str(svg_file),
+                     f"Writing instruction appears in slide text: {excerpt[:180]}")
         box = estimate_text_box(elem, offset_x, offset_y)
         if box is None:
             continue
@@ -3309,7 +3317,7 @@ def validate_svg_set(
     slide_plan: dict[int, list[dict[str, Any]]] | None = None,
     slide_id: int | None = None,
     enforce_blueprint_sync: bool = False,
-    safe_area_profile: str = "legacy",
+    safe_area_profile: str = DEFAULT_SAFE_AREA_PROFILE,
     safe_edge_whitelist: set[str] | None = None,
     profile: str = "presentation",
 ) -> dict[str, Any]:
@@ -5345,11 +5353,113 @@ def validate_visual_baseline_delivery_gate(
     return metrics
 
 
-def validate_pptx(pptx_path: Path, expected_slides: int, findings: list[Finding]) -> dict[str, Any]:
+
+def _slide_relationship_id_collisions(pptx_path: Path) -> dict[str, list[str]]:
+    """Return duplicate relationship IDs in slide relationship parts."""
+    collisions: dict[str, list[str]] = {}
+    with zipfile.ZipFile(pptx_path, "r") as package:
+        for name in sorted(package.namelist()):
+            normalized = name.replace("\\\\", "/")
+            if not normalized.startswith("ppt/slides/_rels/") or not normalized.endswith(".rels"):
+                continue
+            root = ET.fromstring(package.read(name))
+            seen: set[str] = set()
+            duplicates: set[str] = set()
+            for relation in root:
+                relationship_id = str(relation.attrib.get("Id") or "")
+                if not relationship_id:
+                    continue
+                if relationship_id in seen:
+                    duplicates.add(relationship_id)
+                seen.add(relationship_id)
+            if duplicates:
+                collisions[normalized] = sorted(duplicates)
+    return collisions
+
+
+def _iter_pptx_shapes(shapes: Any):
+    """Yield top-level and nested PowerPoint shapes without flattening the deck."""
+    for shape in shapes:
+        yield shape
+        child_shapes = getattr(shape, "shapes", None)
+        if child_shapes is not None:
+            yield from _iter_pptx_shapes(child_shapes)
+
+
+_PICTURE_SHAPE_TYPE = 13  # python-pptx MSO_SHAPE_TYPE.PICTURE
+
+
+def _reconcile_routed_pictures(
+    prs: Any,
+    project_dir: Path | None,
+    canvas_key: str,
+    findings: list[Finding],
+    pptx_path: Path,
+) -> dict[str, Any] | None:
+    """Hand the delivered pictures to the routing owner and record what it decides.
+
+    Returns None when the project declares no routes, leaving the historical
+    ``native-pptx-has-pictures`` behaviour untouched. Which picture is justified, and what stays
+    blocking, is owned by ``pipeline.reconstruction_assets``; this file only walks the deck and
+    emits.
+    """
+    if project_dir is None:
+        return None
+    delivered = [
+        (slide_index, shape)
+        for slide_index, slide in enumerate(prs.slides)
+        for shape in _iter_pptx_shapes(slide.shapes)
+        if shape.shape_type == _PICTURE_SHAPE_TYPE
+    ]
+    verdict = reconcile_native_pictures(
+        Path(project_dir),
+        canvas_key,
+        delivered,
+        int(prs.slide_width) or 1,
+        int(prs.slide_height) or 1,
+    )
+    if verdict is None:
+        return None
+    for finding in verdict.pop("findings", []):
+        emit(findings, finding["severity"], finding["code"], str(pptx_path), finding["message"])
+    return verdict
+
+
+def validate_pptx(
+    pptx_path: Path,
+    expected_slides: int,
+    findings: list[Finding],
+    project_dir: Path | None = None,
+    canvas_key: str = "",
+) -> dict[str, Any]:
     metrics: dict[str, Any] = {"pptx": str(pptx_path), "exists": pptx_path.exists()}
     if not pptx_path.exists():
         emit(findings, "warning", "missing-pptx", str(pptx_path), "PPTX export does not exist; skipping PPTX checks.")
         return metrics
+
+    # Hashed before any check can abort, so the report always names the exact bytes its PPTX claims
+    # were made against; that binding is what lets a later run refuse a report it did not write.
+    metrics["sha256"] = sha256_file(pptx_path)
+
+    try:
+        relationship_collisions = _slide_relationship_id_collisions(pptx_path)
+    except (zipfile.BadZipFile, OSError, ET.ParseError, KeyError, ValueError) as exc:
+        emit(findings, "error", "invalid-pptx", str(pptx_path), f"Could not validate PPTX package: {exc}")
+        return metrics
+    if relationship_collisions:
+        metrics["relationship_id_collisions"] = relationship_collisions
+        details = "; ".join(
+            f"{name}: {', '.join(ids)}" for name, ids in sorted(relationship_collisions.items())
+        )
+        emit(
+            findings,
+            "error",
+            "invalid-pptx-relationships",
+            str(pptx_path),
+            f"PPTX has duplicate slide relationship IDs and may not open in PowerPoint: {details}",
+        )
+        return metrics
+
     try:
         from pptx import Presentation
         from pptx.exc import InvalidXmlError, PackageNotFoundError
@@ -5363,10 +5473,17 @@ def validate_pptx(pptx_path: Path, expected_slides: int, findings: list[Finding]
         emit(findings, "error", "invalid-pptx", str(pptx_path), f"Could not open PPTX: {exc}")
         return metrics
 
+    recursive_shapes = [
+        shape
+        for slide in prs.slides
+        for shape in _iter_pptx_shapes(slide.shapes)
+    ]
     text_shapes = sum(
-        1 for slide in prs.slides for shape in slide.shapes if hasattr(shape, "text") and shape.text.strip()
+        1 for shape in recursive_shapes if hasattr(shape, "text") and shape.text.strip()
     )
-    pictures = sum(1 for slide in prs.slides for shape in slide.shapes if shape.shape_type == 13)
+    pictures = sum(
+        1 for shape in recursive_shapes if shape.shape_type == _PICTURE_SHAPE_TYPE
+    )
     shape_count = sum(len(slide.shapes) for slide in prs.slides)
     metrics.update(
         {
@@ -5385,14 +5502,19 @@ def validate_pptx(pptx_path: Path, expected_slides: int, findings: list[Finding]
             str(pptx_path),
             f"Expected {expected_slides} slides, found {len(prs.slides)}.",
         )
-    if "native" in pptx_path.stem and pictures:
-        emit(
-            findings,
-            "warning",
-            "native-pptx-has-pictures",
-            str(pptx_path),
-            f"Native PPTX contains {pictures} picture shape(s).",
-        )
+    if "native" in pptx_path.stem:
+        routed = _reconcile_routed_pictures(prs, project_dir, canvas_key, findings, pptx_path)
+        if routed is None:
+            if pictures:
+                emit(
+                    findings,
+                    "warning",
+                    "native-pptx-has-pictures",
+                    str(pptx_path),
+                    f"Native PPTX contains {pictures} picture shape(s).",
+                )
+        else:
+            metrics["routed_picture_provenance"] = routed
     if "native" in pptx_path.stem and text_shapes == 0:
         emit(findings, "error", "native-pptx-no-text", str(pptx_path), "Native PPTX has no editable text shapes.")
     return metrics
@@ -5497,7 +5619,7 @@ def run_qa(
     strict: bool = False,
     slide_id: int | None = None,
     enforce_blueprint_sync: bool = False,
-    safe_area_profile: str = "legacy",
+    safe_area_profile: str = DEFAULT_SAFE_AREA_PROFILE,
     enable_visual_qa: bool = False,
     profile: str = "presentation",
     quality_mode: str = "dev-fast",
@@ -5691,7 +5813,13 @@ def run_qa(
         seen_metric_keys: set[str] = set()
         for index, explicit_path in enumerate(explicit_paths, start=1):
             metric_key = explicit_pptx_metric_key(explicit_path, index, seen_metric_keys)
-            metrics[metric_key] = validate_pptx(explicit_path, len(slides), findings)
+            metrics[metric_key] = validate_pptx(
+                explicit_path,
+                len(slides),
+                findings,
+                project_dir=project_dir,
+                canvas_key=canvas.key,
+            )
     else:
         native = project_dir / "exports" / "output-native.pptx"
         raster = project_dir / "exports" / "output.pptx"
@@ -5706,10 +5834,14 @@ def run_qa(
                 raster = semantic_raster
         if native.exists():
             checked_paths.append(str(native))
-            metrics["native_pptx"] = validate_pptx(native, len(slides), findings)
+            metrics["native_pptx"] = validate_pptx(
+                native, len(slides), findings, project_dir=project_dir, canvas_key=canvas.key
+            )
         if raster.exists():
             checked_paths.append(str(raster))
-            metrics["raster_pptx"] = validate_pptx(raster, len(slides), findings)
+            metrics["raster_pptx"] = validate_pptx(
+                raster, len(slides), findings, project_dir=project_dir, canvas_key=canvas.key
+            )
         metrics["checked_pptx_paths"] = checked_paths
 
     visual_metrics: VisualMetrics = {
@@ -5842,7 +5974,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--safe-area-profile",
         choices=("legacy", "presentation"),
-        default="legacy",
+        default=DEFAULT_SAFE_AREA_PROFILE,
         help="Safe-area warning profile. presentation is stricter near slide edges.",
     )
     parser.add_argument(

@@ -77,6 +77,8 @@ TEXT_LAYOUT_FINDING_CODES = {
     "text-overlap-risk",
 }
 
+DRAFT_REVIEW_CODES = TEXT_LAYOUT_FINDING_CODES | {"planning-content-overload"}
+
 
 def _read_json(path: Path) -> dict[str, Any]:
     if not path.exists():

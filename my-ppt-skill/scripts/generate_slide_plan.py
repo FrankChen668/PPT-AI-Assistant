@@ -168,6 +168,9 @@ def infer_page_type(slide: dict[str, Any]) -> str:
     explicit = str(slide.get("page_type") or "").strip().lower().replace("_", "-")
     if explicit in PAGE_TYPES:
         return explicit
+    visual_hint = str(slide.get("visual_page_type") or "").strip().lower()
+    if visual_hint in PAGE_TYPES:
+        return visual_hint
     layout_tag = str(slide.get("layout_tag") or "").strip()
     if layout_tag in PAGE_TYPE_BY_LAYOUT:
         return PAGE_TYPE_BY_LAYOUT[layout_tag]

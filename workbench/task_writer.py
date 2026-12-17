@@ -1,9 +1,33 @@
 from __future__ import annotations
 
 import json
+import re
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+
+from workbench.provider_runtime import SECRET_PATTERNS, sanitize_generation_error_message
+
+
+def save_outline_failure_evidence(evidence: dict, directory: Path) -> dict:
+    """Keep rejected planning output locally before the temporary intake is removed."""
+    # Only planning text is retained; never serialize config, request headers or exceptions.
+    retained = {}
+    for key in ("stage", "reason", "raw_response", "source_text", "user_request"):
+        value = evidence.get(key)
+        if isinstance(value, str):
+            for pattern in SECRET_PATTERNS:
+                value = pattern.sub(lambda match: f"{match.group(1)}[redacted]" if match.lastindex else "[redacted]", value)
+            value = re.sub(r'(?i)("(?:api_key|apikey|authorization|token|secret)"\s*:\s*")[^"]*', r'\1[redacted]', value)
+        retained[key] = value
+    output = directory / f"outline-failure-{uuid.uuid4().hex}.json"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(retained, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        return {"failure_stage": retained["stage"], "evidence_save_error": sanitize_generation_error_message(exc)}
+    return {"failure_stage": retained["stage"], "evidence_path": str(output)}
 
 _CTX: dict = {}
 
@@ -170,6 +194,30 @@ def import_sources_for_document(project_name: str, source_inputs: list[str], mov
         "stdout": str(result.get("stdout") or "").strip(),
     }
 
+def format_document_intake_diagnostics(result: dict[str, Any]) -> str:
+    details: list[str] = []
+    if result.get("parse_quality_score") is not None:
+        details.append(f"parse_quality_score={result['parse_quality_score']}")
+    if result.get("quality_threshold") is not None:
+        details.append(f"quality_threshold={result['quality_threshold']}")
+
+    warning_details: list[str] = []
+    warnings = result.get("warnings")
+    if isinstance(warnings, list):
+        for warning in warnings:
+            if isinstance(warning, dict):
+                code = str(warning.get("code") or "").strip()
+                message = str(warning.get("message") or "").strip()
+                if code or message:
+                    warning_details.append(f"{code}: {message}" if code else message)
+            elif isinstance(warning, str) and warning.strip():
+                warning_details.append(warning.strip())
+    if warning_details:
+        details.append("warnings=[" + "; ".join(warning_details) + "]")
+    elif str(result.get("warning") or "").strip():
+        details.append(str(result["warning"]).strip())
+    return "; ".join(details)
+
 def run_document_intake_for_document(project_name: str, quality_threshold: int = 55) -> dict:
     result = run_document_intake(project_name, quality_threshold)
     if not isinstance(result, dict):
@@ -178,7 +226,7 @@ def run_document_intake_for_document(project_name: str, quality_threshold: int =
     parse_quality_score = int(result.get("parse_quality_score") or 0)
     response = {
         "project": project_name,
-        "quality_threshold": quality_threshold,
+        "quality_threshold": int(result.get("quality_threshold") or quality_threshold),
         "parse_quality_score": parse_quality_score,
         "gate_passed": gate_passed,
         "fallback_triggered": bool(result.get("fallback_triggered", False)),
@@ -190,27 +238,28 @@ def run_document_intake_for_document(project_name: str, quality_threshold: int =
         },
     }
     if not gate_passed:
-        response["warning"] = (
-            "Intake quality gate is not passed yet. "
-            "Please review parse_report.json and补齐源文档/假设后再进入正式规划。"
-        )
+        diagnostics = format_document_intake_diagnostics(result)
+        response["warning"] = "Intake quality gate is not passed yet."
+        if diagnostics:
+            response["warning"] += f" {diagnostics}"
     return response
 
 
-def build_document_planning_context(project_name: str) -> str:
+def _build_document_planning_materials(project_name: str) -> tuple[str, tuple[str, ...]]:
     project_path = project_dir(project_name).resolve()
     manifest_path = project_path / "sources" / "manifest.json"
     if not manifest_path.is_file():
-        return ""
+        return "", ()
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"无法读取 source manifest：{exc}") from exc
     records = manifest.get("records") if isinstance(manifest, dict) else None
     if not isinstance(records, list):
-        return ""
+        return "", ()
 
     blocks: list[str] = []
+    source_ids: list[str] = []
     total_chars = 0
     for record in records:
         if not isinstance(record, dict):
@@ -237,7 +286,9 @@ def build_document_planning_context(project_name: str) -> str:
         source_limit = min(DOCUMENT_PLANNING_MAX_CHARS_PER_SOURCE, remaining)
         chunk = source_text[:source_limit]
         truncated = len(source_text) > source_limit
-        source_id = str(record.get("id") or record.get("original") or markdown_ref).strip()
+        source_id = str(record.get("id") or "").strip()
+        if not source_id:
+            continue
         truncation_note = (
             f"\n[该 source 已截取前 {source_limit} 个字符，剩余内容未进入本次规划上下文。]"
             if truncated
@@ -245,9 +296,17 @@ def build_document_planning_context(project_name: str) -> str:
         )
         block = f"--- source_id: {source_id} ---\n{chunk}{truncation_note}"
         blocks.append(block)
+        if source_id not in source_ids:
+            source_ids.append(source_id)
         total_chars += len(chunk) + len(truncation_note)
 
-    return "\n\n".join(blocks)[:DOCUMENT_PLANNING_MAX_SOURCE_CHARS]
+    context = "\n\n".join(blocks)[:DOCUMENT_PLANNING_MAX_SOURCE_CHARS]
+    return context, tuple(source_ids)
+
+
+def build_document_planning_context(project_name: str) -> str:
+    """Build bounded source text for planning; source identity stays in structured metadata."""
+    return _build_document_planning_materials(project_name)[0]
 
 
 def prepare_document_sources(payload: dict) -> dict[str, Any] | None:
@@ -265,10 +324,13 @@ def prepare_document_sources(payload: dict) -> dict[str, Any] | None:
     source_import = import_sources_for_document(project_name, source_inputs, bool(payload.get("source_move")))
     source_intake = run_document_intake_for_document(project_name)
     if not bool(source_intake.get("gate_passed")):
-        warning = str(source_intake.get("warning") or "").strip()
-        detail = warning or "请检查 parse_report.json 并补充可用源材料。"
+        if isinstance(source_intake.get("warnings"), list):
+            detail = format_document_intake_diagnostics(source_intake)
+        else:
+            detail = str(source_intake.get("warning") or "").strip()
+        detail = detail or "请检查 parse_report.json 并补充可用源材料。"
         raise ValueError(f"文档 Intake 未通过，已停止内容规划：{detail}")
-    source_grounded_context = build_document_planning_context(project_name)
+    source_grounded_context, source_grounded_ids = _build_document_planning_materials(project_name)
     if not source_grounded_context.strip():
         raise ValueError("文档 Intake 已通过，但没有提取到可用于内容规划的正文。")
     return {
@@ -277,6 +339,7 @@ def prepare_document_sources(payload: dict) -> dict[str, Any] | None:
         "source_import": source_import,
         "source_intake": source_intake,
         "source_grounded_context": source_grounded_context,
+        "source_grounded_ids": list(source_grounded_ids),
     }
 
 def create_agent_task(
@@ -613,6 +676,11 @@ def create_workbench_task(
     page_count = page_count_from_payload(payload)
     scene_key = require_choice(payload.get("scene", "proposal"), "scene", SCENES)
     style_key = require_choice(payload.get("style_profile", "consulting_blue"), "style_profile", STYLE_PROFILES)
+    palette_id = None
+    if "palette_id" in payload:
+        palette_id = str(payload.get("palette_id") or "").strip()
+        if palette_id not in STYLE_PROFILES:
+            raise ValueError("palette_id must be one of " + ", ".join(sorted(STYLE_PROFILES)) + ".")
     template_mode = require_choice(payload.get("template_mode", "free"), "template_mode", set(TEMPLATE_MODES.keys()))
     generation_mode = "api_auto"
     project_name = validate_project_name(str(payload.get("project_name") or build_project_name(deck_type)))
@@ -645,10 +713,14 @@ def create_workbench_task(
         "style_profile": style_key,
         "template_mode": template_mode,
         "generation_mode": generation_mode,
+        "polish_effort": payload.get("polish_effort"),
         "deck_type": deck_type,
         "workflow_mode": workflow_mode,
         "deck_thesis": deck_thesis,
+        "canvas_format": payload.get("canvas_format", "ppt169"),
     }
+    if palette_id is not None:
+        project_payload["palette_id"] = palette_id
     project_data = write_project_files(project_name, project_payload)
     source_import: dict[str, Any] | None = None
     source_intake: dict[str, Any] | None = None

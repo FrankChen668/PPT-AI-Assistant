@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 
@@ -107,4 +108,26 @@ def canonicalize_style_tokens(style: dict[str, Any], prompt_text: str) -> dict[s
 
     _ensure_safe_text_background_contrast(tokens, (style or {}).get("background_color"))
     tokens["style_source"] = "prompt_explicit" if has_override else "profile_default"
+    return tokens
+
+
+def read_design_tokens(target: Path) -> dict[str, str]:
+    tokens = {
+        "primary_color": "#123B7A",
+        "accent_color": "#FF7A1A",
+        "background_color": "#F7FAFF",
+        "text_color": "#172033",
+        "muted_color": "#667085",
+    }
+    path = target / "design_spec.md"
+    if not path.exists():
+        return tokens
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line.startswith("- ") or ":" not in line:
+            continue
+        key, value = line[2:].split(":", 1)
+        key = key.strip()
+        if key in tokens:
+            tokens[key] = value.strip()
     return tokens

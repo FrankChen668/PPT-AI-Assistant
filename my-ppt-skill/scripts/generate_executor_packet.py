@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from pipeline.reconstruction_assets import DECK_AUTHORED, materialise_routed_assets
+from pipeline.reconstruction_observations import normalize_reconstruction_observations
 from profile_policy import resolve_profile_policy
 
 
@@ -240,6 +242,22 @@ def _layout_plan_from_slide_plan(slide_plan_row: dict[str, Any]) -> dict[str, An
 def _render_markdown(packet: dict[str, Any]) -> str:
     forbidden = packet.get("forbidden")
     forbidden_lines = "\n".join(f"- {item}" for item in forbidden) if isinstance(forbidden, list) else "- none"
+    reconstruction_observations = packet.get("reconstruction_observations")
+    observation_section = ""
+    if isinstance(reconstruction_observations, dict):
+        observation_section = (
+            "## Reconstruction Observations\n\n"
+            f"```json\n{json.dumps(reconstruction_observations, ensure_ascii=False, separators=(',', ':'))}\n```\n\n"
+        )
+    routed_assets = packet.get("reconstruction_assets")
+    if isinstance(routed_assets, dict) and routed_assets.get("assets"):
+        observation_section += (
+            "## Routed Source-Faithful Assets\n\n"
+            "Each listed object must be authored as an <image> referencing exactly the given "
+            "crop_path at exactly the given bbox_target, and must not be redrawn as native "
+            "shapes. The exporter embeds that crop as a native picture.\n\n"
+            f"```json\n{json.dumps(routed_assets, ensure_ascii=False, separators=(',', ':'))}\n```\n\n"
+        )
     return (
         f"# Executor Packet: Slide {packet['slide_id']:02d}\n\n"
         f"- project: `{packet['project']}`\n"
@@ -252,6 +270,7 @@ def _render_markdown(packet: dict[str, Any]) -> str:
         f"```json\n{json.dumps(packet.get('budget_policy', {}), ensure_ascii=False, indent=2)}\n```\n\n"
         f"## Execution Policy\n\n"
         f"```json\n{json.dumps(packet.get('execution_policy', {}), ensure_ascii=False, indent=2)}\n```\n\n"
+        f"{observation_section}"
         f"## Visual Contract\n\n"
         f"```json\n{json.dumps(packet.get('visual_contract', {}), ensure_ascii=False, indent=2)}\n```\n\n"
         f"## Narrative Composition\n\n"
@@ -279,6 +298,13 @@ def build_executor_packet(project_dir: Path, *, slide_id: int) -> dict[str, Any]
     target_svg = f"svg_output/slide_{slide_id:02d}.svg"
     project_cli = _project_cli_path(project_dir)
     design_spec_summary = _parse_design_spec(project_dir / "design_spec.md")
+    canvas_key = str(design_spec_summary.get("canvas") or "")
+    reconstruction_observations = normalize_reconstruction_observations(
+        project_dir,
+        blueprint_slide=blueprint_slide,
+        plan_slide=plan_slide,
+        canvas_key=canvas_key,
+    )
     style_profile = str(style_route.get("style_profile") or design_spec_summary.get("style_profile") or "").lower()
     governance_profile = (
         "proposal_consulting"
@@ -328,6 +354,13 @@ def build_executor_packet(project_dir: Path, *, slide_id: int) -> dict[str, Any]
         "forbidden": _forbidden_from_plan(plan_slide),
         "verify": f"python scripts/run_mode.py dev-fast {project_cli} --slide {slide_id}",
     }
+    if reconstruction_observations is not None:
+        packet["reconstruction_observations"] = reconstruction_observations
+        routed_assets = materialise_routed_assets(
+            project_dir, canvas_key, slide_id=slide_id, deck_source=DECK_AUTHORED
+        )
+        if routed_assets["assets"]:
+            packet["reconstruction_assets"] = routed_assets
     return packet
 
 

@@ -14,6 +14,18 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 
+from g2_evaluation import (
+    MEASUREMENT_DIMENSIONS,
+    build_run_identity,
+    changed_files,
+    code_identity,
+    evaluator_bundle_paths,
+    evaluator_bundle_record,
+    measurement_for_runner,
+    snapshot_files,
+    validate_cohort_entry,
+)
+
 Mode = Literal["dev-fast", "release-safe"]
 RunMode = Literal["dev-fast", "release-safe", "both"]
 
@@ -109,6 +121,17 @@ def load_set_config(path: Path) -> dict[str, Any]:
     projects = payload.get("projects")
     if not isinstance(projects, list) or not projects:
         raise ValueError("fixed baseline set must contain a non-empty 'projects' list.")
+    if payload.get("cohort_contract_version") == 1:
+        sample_ids: set[str] = set()
+        for item in projects:
+            if not isinstance(item, dict):
+                raise ValueError("each project item must be an object.")
+            cohort = validate_cohort_entry(item)
+            if cohort["sample_id"] in sample_ids:
+                raise ValueError(f"duplicate cohort sample_id: {cohort['sample_id']}")
+            sample_ids.add(cohort["sample_id"])
+    elif payload.get("cohort_contract_version") is not None:
+        raise ValueError("unsupported cohort_contract_version")
     for item in projects:
         if not isinstance(item, dict):
             raise ValueError("each project item must be an object.")
@@ -224,8 +247,16 @@ def _run_command(command: list[str], *, cwd: Path) -> CompletedRun:
         )
 
 
-def build_command(py: str, *, mode: Mode, project: str, slide: int) -> list[str]:
-    command = [py, "scripts/run_mode.py", mode, f"projects/{project}"]
+def build_command(
+    py: str,
+    *,
+    mode: Mode,
+    project: str,
+    slide: int,
+    project_path: str = "",
+) -> list[str]:
+    project_arg = project_path.strip() or f"projects/{project}"
+    command = [py, "scripts/run_mode.py", mode, project_arg]
     if mode == "dev-fast":
         command.extend(["--slide", str(slide)])
     return command
@@ -240,6 +271,10 @@ def run_fixed_baseline_set(
 ) -> list[dict[str, Any]]:
     py = sys.executable
     modes = _mode_sequence(mode)
+    cohort_enabled = config.get("cohort_contract_version") == 1
+    identity_code = code_identity(skill_dir.parent) if cohort_enabled else {}
+    evaluator_files = evaluator_bundle_paths(skill_dir) if cohort_enabled else []
+    experiment_id = str(config.get("experiment_id") or f"fixed-baseline:{config.get('set_name') or 'unnamed'}")
     projects = config.get("projects") or []
     results: list[dict[str, Any]] = []
     for project_entry in projects:
@@ -255,7 +290,21 @@ def run_fixed_baseline_set(
         for run_mode in modes:
             if run_mode not in configured_modes:
                 continue
-            command = build_command(py, mode=run_mode, project=project_name, slide=slide)
+            project_path_text = str(project_entry.get("project_path") or "").strip()
+            project_root = (
+                Path(project_path_text).expanduser().resolve()
+                if project_path_text
+                else (skill_dir / "projects" / project_name).resolve()
+            )
+            input_snapshot = snapshot_files(project_root) if cohort_enabled else ()
+            started_at = datetime.now().isoformat(timespec="seconds")
+            command = build_command(
+                py,
+                mode=run_mode,
+                project=project_name,
+                slide=slide,
+                project_path=project_path_text,
+            )
             run = _run_command(command, cwd=skill_dir)
             status = "pass" if run.returncode == 0 else "fail"
             category = ""
@@ -279,8 +328,42 @@ def run_fixed_baseline_set(
                 "stderr_summary": _pick_summary_lines(run.stderr),
                 "failure_category": category,
                 "command_error": run.command_error,
-                "ran_at": datetime.now().isoformat(timespec="seconds"),
+                "ran_at": started_at,
+                "measurement": measurement_for_runner(
+                    mode=run_mode,
+                    status=status,
+                    family=str(project_entry.get("family") or "generation"),
+                ),
             }
+            if cohort_enabled:
+                sample = validate_cohort_entry(project_entry)
+                record.update(sample)
+                output_changes = changed_files(input_snapshot, snapshot_files(project_root))
+                record["run_identity"] = build_run_identity(
+                    experiment_id=experiment_id,
+                    started_at=started_at,
+                    code=identity_code,
+                    runtime_component="component.finalize-export-qa",
+                    sample=sample,
+                    sample_context={
+                        key: project_entry.get(key)
+                        for key in ("expected", "modes", "baseline_role", "source")
+                    },
+                    input_files=[],
+                    prompt=None,
+                    generation={
+                        "status": "unavailable",
+                        "provider": "unavailable",
+                        "model": "unavailable",
+                        "params": None,
+                        "fallback_used": None,
+                        "reason": "fixed baseline does not replay generation and fixture provenance is not attached",
+                    },
+                    evaluator_files=evaluator_files,
+                    output_files=[],
+                    input_snapshot=input_snapshot,
+                    output_changes=output_changes,
+                )
             results.append(record)
     return results
 
@@ -547,6 +630,11 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = {
         "set_name": str(config.get("set_name") or ""),
+        "cohort_contract_version": config.get("cohort_contract_version"),
+        "experiment_id": str(config.get("experiment_id") or f"fixed-baseline:{config.get('set_name') or 'unnamed'}"),
+        "code": code_identity(Path(__file__).resolve().parents[2]) if config.get("cohort_contract_version") == 1 else {},
+        "measurement_dimensions": list(MEASUREMENT_DIMENSIONS),
+        "evaluator_bundle": evaluator_bundle_record(evaluator_bundle_paths(skill_dir)),
         "set_path": str(set_path),
         "mode": args.mode,
         "slide": max(1, int(args.slide)),

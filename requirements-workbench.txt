@@ -1,0 +1,6 @@
+# Pinned Workbench credential and model SDK dependencies.
+# 1.106.2 is the pre-incident release; never install the compromised 1.107.0 artifact.
+fastapi==0.141.1
+keyring==25.7.0
+litellm==1.106.2
+uvicorn==0.51.0

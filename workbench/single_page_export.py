@@ -194,18 +194,43 @@ def prepare_single_slide_project(project_dir: Path, slide_id: int, *, slide_no: 
 
     blueprint = read_json(project_dir / "blueprint.json", {"slides": []})
     blueprint_items = blueprint.get("slides", []) if isinstance(blueprint, dict) else []
-    blueprint_slide = optional_selected_item(blueprint_items, slide_id, ("id", "slide_id"))
+    selected_blueprint_slide = optional_selected_item(blueprint_items, slide_id, ("id", "slide_id"))
+    blueprint_slide = selected_blueprint_slide
     if not blueprint_slide:
         blueprint_slide = first_dict_item(blueprint_items) or fallback_blueprint_slide(slide_id)
     normalized_blueprint_slide = renumber_slide(blueprint_slide, "id")
     write_json(work_dir / "blueprint.json", {"slides": [normalized_blueprint_slide]})
 
+    source_refs = normalized_blueprint_slide.get("source_refs")
+    source_ref_ids = {
+        str(source_ref).strip()
+        for source_ref in source_refs
+        if source_ref is not None and str(source_ref).strip()
+    } if isinstance(source_refs, list) else set()
+    qa_source_manifest_path = project_dir / "sources" / "manifest.json"
+    if source_ref_ids and qa_source_manifest_path.is_file():
+        qa_source_manifest = read_json(qa_source_manifest_path, {})
+        qa_records = qa_source_manifest.get("records") if isinstance(qa_source_manifest, dict) else None
+        selected_qa_records = [
+            dict(record)
+            for record in (qa_records if isinstance(qa_records, list) else [])
+            if isinstance(record, dict) and str(record.get("id") or "").strip() in source_ref_ids
+        ]
+        if selected_qa_records:
+            qa_source_manifest["records"] = selected_qa_records
+            write_json(work_dir / "sources" / "manifest.json", qa_source_manifest)
+
     visual_plan = read_json(project_dir / "slide_visual_plan.json", {"slides": []})
     visual_items = visual_plan.get("slides", []) if isinstance(visual_plan, dict) else []
-    visual_slide = optional_selected_item(visual_items, slide_id, ("slide_id", "id"))
+    selected_visual_slide = optional_selected_item(visual_items, slide_id, ("slide_id", "id"))
+    visual_slide = selected_visual_slide
     if not visual_slide:
         visual_slide = first_dict_item(visual_items) or fallback_visual_plan_slide(slide_id, normalized_blueprint_slide)
-    write_json(work_dir / "slide_visual_plan.json", {"slides": [renumber_slide(visual_slide, "slide_id")]})
+    evidence_is_selected = selected_blueprint_slide is not None and selected_visual_slide is not None
+    visual_slide_for_clone = dict(visual_slide)
+    if not evidence_is_selected:
+        visual_slide_for_clone.pop("source_observations", None)
+    write_json(work_dir / "slide_visual_plan.json", {"slides": [renumber_slide(visual_slide_for_clone, "slide_id")]})
 
     slide_plan = read_json(project_dir / "slide_plan.json", {"slides": []})
     plan_items = slide_plan.get("slides", []) if isinstance(slide_plan, dict) else []
@@ -215,6 +240,92 @@ def prepare_single_slide_project(project_dir: Path, slide_id: int, *, slide_no: 
         plan_slide = {}
     if plan_slide:
         write_json(work_dir / "slide_plan.json", {"version": slide_plan.get("version", 1), "slides": [renumber_slide(plan_slide, "slide_id")]})
+
+    observations = visual_slide.get("source_observations") if evidence_is_selected else None
+    source_id = str(observations.get("source_id") or "").strip() if isinstance(observations, dict) else ""
+    if source_id:
+        try:
+            source_manifest = read_json(project_dir / "source_manifest.json", {})
+        except (OSError, ValueError):
+            source_manifest = {}
+        records = source_manifest.get("records") if isinstance(source_manifest, dict) else None
+        source_record = next(
+            (
+                dict(item)
+                for item in (records if isinstance(records, list) else [])
+                if isinstance(item, dict) and str(item.get("source_id") or "") == source_id
+            ),
+            None,
+        )
+        if (
+            source_record
+            and source_record.get("source_type") == "visual_reference"
+            and source_record.get("reference_only") is True
+        ):
+            original = Path(str(source_record.get("original") or ""))
+            candidates = (
+                [original, project_dir / "sources" / original.name]
+                if original.is_absolute()
+                else [project_dir / original, project_dir / "sources" / original]
+            )
+            source_file = next((item.resolve() for item in candidates if item.is_file()), None)
+            expected_sha = str(source_record.get("sha256") or "").strip().lower()
+            if source_file and len(expected_sha) == 64:
+                source_bytes = source_file.read_bytes()
+                if hashlib.sha256(source_bytes).hexdigest() == expected_sha:
+                    relative_source = Path("sources") / source_file.name
+                    local_source = work_dir / relative_source
+                    local_source.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source_file, local_source)
+                    source_record["original"] = relative_source.as_posix()
+                    source_manifest["project"] = str(work_dir)
+                    source_manifest["records"] = [source_record]
+                    write_json(work_dir / "source_manifest.json", source_manifest)
+
+    packet_path = project_dir / "executor_packets" / f"slide_{page_number:02d}.json"
+    try:
+        packet = read_json(packet_path, {})
+    except (OSError, ValueError):
+        packet = {}
+    if (
+        evidence_is_selected
+        and isinstance(packet, dict)
+        and packet.get("project") == project_dir.name
+        and str(packet.get("slide_id")) == str(page_number)
+        and packet.get("target_svg") == f"svg_output/slide_{page_number:02d}.svg"
+    ):
+        current_observations = visual_slide.get("source_observations")
+        packet_observations = packet.get("reconstruction_observations")
+        if current_observations is None:
+            packet_matches_plan = packet_observations is None
+        else:
+            try:
+                from workbench.formal_planning import _skill_function
+
+                normalize = _skill_function(
+                    "pipeline.reconstruction_observations", "normalize_reconstruction_observations"
+                )
+                canvas_key = _skill_function(
+                    "pipeline.reconstruction_observations", "_project_canvas_key"
+                )(project_dir)
+                normalized_current = normalize(
+                    project_dir,
+                    blueprint_slide=blueprint_slide,
+                    plan_slide=visual_slide,
+                    canvas_key=canvas_key,
+                )
+                packet_matches_plan = (
+                    isinstance(normalized_current, dict) and packet_observations == normalized_current
+                )
+            except (OSError, ValueError, TypeError, RuntimeError, ImportError):
+                packet_matches_plan = False
+        if packet_matches_plan:
+            packet["project"] = work_dir.name
+            packet["project_path"] = str(work_dir)
+            packet["slide_id"] = 1
+            packet["target_svg"] = "svg_output/slide_01.svg"
+            packet["verify"] = f"python scripts/run_mode.py dev-fast {work_dir} --slide 1"
+            write_json(work_dir / "executor_packets" / "slide_01.json", packet)
 
     shutil.copy2(source_svg, work_dir / "svg_output" / "slide_01.svg")
     return work_dir

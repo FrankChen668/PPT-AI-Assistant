@@ -23,7 +23,8 @@ def test_healthcheck():
     assert "python" in data["checks"]
     assert "paths" in data["checks"]
     assert "settings" in data["checks"]
-    assert data["summary"]["passed"] == 3
+    assert "http_backend" in data["checks"]
+    assert data["summary"]["passed"] == 4
     assert data["summary"]["failed"] == 0
     print("Healthcheck test PASSED")
 

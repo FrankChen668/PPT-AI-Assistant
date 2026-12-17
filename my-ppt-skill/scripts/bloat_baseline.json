@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "purpose": "Baseline exemptions for the freeze-split line threshold declared in docs/architecture/codebase-bloat-governance.md. Check owner: my-ppt-skill/scripts/check_bloat.py, invoked by the CI quality gate via my-ppt-skill/scripts/verify_quality_gate.py.",
+  "semantics": "An exempt source asset may never grow past baseline_lines (ratchet). The check blocks (1) any new source asset over the freeze threshold and (2) any growth of an exempt asset; it does not block existing hotspots staying at their recorded size. Removing an entry after extraction is part of the exit condition.",
+  "threshold_source": "docs/architecture/codebase-bloat-governance.md (parsed at runtime; never copied into code)",
+  "counting": "physical line count of the tracked working-tree file (len(read_bytes().splitlines()))",
+  "recorded_run": "origin/main 67ec39a93df6726e74d3e60d44fa34c06bbfb1a0, measured 2026-09-29 (physical line splitlines semantics)",
+  "exit_condition": "file drops below the freeze threshold through extraction/split work, then the entry is deleted in the same change",
+  "exempt": [
+    {
+      "path": "my-ppt-skill/scripts/qa_project.py",
+      "baseline_lines": 6009,
+      "reason": "Declared hotspot measured on origin/main at rule activation time (6009 lines, matches the Owner-quoted count). Baseline blocks growth, not the existing violation; extraction work retires this entry.",
+      "recorded": "2026-09-29"
+    },
+    {
+      "path": "workbench/server.py",
+      "baseline_lines": 3471,
+      "reason": "Declared hotspot measured on origin/main at rule activation time (3471 lines, matches the Owner-quoted count).",
+      "recorded": "2026-09-29"
+    }
+  ]
+}

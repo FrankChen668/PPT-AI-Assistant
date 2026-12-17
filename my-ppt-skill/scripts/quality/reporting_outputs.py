@@ -18,33 +18,12 @@ from pathlib import Path
 from typing import Any
 
 from quality.report_io import write_report_json, write_report_markdown
+from quality.warning_classification import (
+    is_delivery_blocking_finding as _is_delivery_blocking_finding,
+    is_visual_delivery_code as _is_visual_delivery_code,
+    normalize_quality_mode as _normalize_quality_mode,
+)
 
-BUDGET_NON_BLOCKING_WARNING_CODES = {
-    "slide-budget-high",
-    "slide-budget-medium",
-}
-DESIGN_TOKEN_NON_BLOCKING_WARNING_CODES = {
-    "theme-readability-low-contrast",
-    "theme-readability-token-missing",
-    "design-token-missing",
-    "design-token-unparseable",
-}
-ASSET_NON_BLOCKING_WARNING_CODES = {
-    "icon-ref-missing",
-    "chart-color-outside-palette",
-    "data-palette-missing",
-}
-RELEASE_SAFE_NON_BLOCKING_WARNING_CODES = {
-    "style-hard-token-color-limit",
-    "style-hard-token-consecutive-homogeneous",
-    "style-hard-token-conclusion-hierarchy-weak",
-    "visual-contract-missing",
-    "visual-contract-incomplete",
-    "visual-contract-invalid-read-path",
-    "visual-contract-invalid-density-budget",
-    "visual-contract-invalid-anti-patterns",
-    "visual-contract-scene-mismatch",
-}
 SINGLE_SLIDE_MAX_RETRY_ATTEMPTS = 2
 DECK_LEVEL_MAX_RETRY_ATTEMPTS = 1
 
@@ -60,42 +39,6 @@ def _asdict_finding(item: Any) -> dict[str, Any]:
         "path": str(getattr(item, "path", "")),
         "message": str(getattr(item, "message", "")),
     }
-
-
-def _normalize_quality_mode(value: str | None) -> str:
-    candidate = (value or "").strip().lower()
-    if candidate in {"dev-fast", "release-safe", "premium"}:
-        return candidate
-    return "dev-fast"
-
-
-def _is_warning_non_blocking(code: str, quality_mode: str) -> bool:
-    mode = _normalize_quality_mode(quality_mode)
-    if code in BUDGET_NON_BLOCKING_WARNING_CODES:
-        return True
-    if code in DESIGN_TOKEN_NON_BLOCKING_WARNING_CODES:
-        return True
-    if code in ASSET_NON_BLOCKING_WARNING_CODES:
-        return True
-    if mode == "release-safe" and code in RELEASE_SAFE_NON_BLOCKING_WARNING_CODES:
-        return True
-    return False
-
-
-def _is_visual_delivery_code(code: str) -> bool:
-    return code.startswith("visual-") or code.startswith("style-") or code.startswith("prompt-pattern-")
-
-
-def _is_delivery_blocking_finding(finding: Any, quality_mode: str, strict_effective: bool) -> bool:
-    severity = str(getattr(finding, "severity", ""))
-    code = str(getattr(finding, "code", ""))
-    if severity == "error":
-        return True
-    if not strict_effective:
-        return False
-    if severity != "warning":
-        return False
-    return not _is_warning_non_blocking(code, quality_mode)
 
 
 def _project_cli_path(project_path: str) -> str:

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from generate_design_story_plan import build_design_story_plan
-from generate_slide_plan import build_semantic_plan_row
+from generate_slide_plan import PAGE_TYPE_BY_LAYOUT, build_semantic_plan_row
 from pipeline.scene_router import build_execution_policy, classify_slide_scene
 from pipeline.visual_contracts import build_visual_contract
 from prompt_pattern_catalog import resolve_prompt_pattern
@@ -31,6 +31,28 @@ DEFAULT_LAYOUTS_INDEX = SKILL_DIR / "ppt-ai-core" / "templates" / "layouts" / "l
 DEFAULT_TEMPLATE_CATALOG = SKILL_DIR / "templates" / "template_catalog.json"
 TEMPLATE_LOOKUP_MODE = "index_then_lazy_load"
 TEMPLATE_REFERENCE_MAX_PER_SLIDE = 2
+REFERENCE_FILE_MAX_BYTES = 2_000_000
+# The drawing prompt reads art_direction.md through a fixed window, so a scoring trace that grows with
+# the catalogue must not cost the pages their own strategy. Reference assets stay listed in full inside
+# reference_pack.json; only this human-facing digest is capped.
+SELECTION_RECORD_MAX_REJECTED = 5
+# The deck-wide reference offer and the pages' own guidance compete for one fixed prompt window, so the
+# offer gets a slice of it instead of the catalogue's whole wording. Reference assets and every full
+# statement stay in reference_pack.json.
+REFERENCE_OFFER_MAX_CHARS = 1_600
+# Reference paths are addresses, and the list of them competes with the pages for the same window. Measured
+# on the shipped catalogue: 138 distinct paths it can compose, the longest 83 characters
+# (``.../consulting_classic/03_content_history_growth_timeline.svg``), so this bound leaves every reference a
+# real deck lists printed and caps only the author whose directory tree is far longer than this one.
+REFERENCE_FILE_LIST_MAX_CHARS = 1_200
+# The per-page record quotes a refused statement to identify it, and it prints once per page.
+TRADEOFF_QUOTE_MAX_CHARS = 120
+# A deck repeats its refusals, so the record names the pages that decided alike instead of printing
+# one line per page until the file and the prompt window fill up.
+TRADEOFF_SLIDES_SHOWN = 8
+# What a page borrowed is part of its decision, so it is named on the shared line -- identified, not
+# reprinted, and the same number of items as the pages themselves get before an "and N more" tail.
+TRADEOFF_STATEMENTS_SHOWN = 3
 
 RECOMMENDATION_RULES: list[tuple[str, tuple[str, ...], list[str]]] = [
     (
@@ -140,20 +162,6 @@ def _read_json(path: Path) -> dict[str, Any]:
         return json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         raise ValueError(f"Invalid JSON file: {path} ({exc})") from exc
-
-
-def _to_int(value: Any, default: int) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _to_float(value: Any, default: float) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
 
 
 def _parse_design_spec(path: Path) -> dict[str, str]:
@@ -485,9 +493,51 @@ def _slide_reference_files(reference_files: list[str], layout_tag: str) -> list[
     return filtered[:TEMPLATE_REFERENCE_MAX_PER_SLIDE]
 
 
+def _reference_file_was_read(value: str, project_dir: Path | None) -> bool:
+    """True only when the reference asset's bytes were actually read.
+
+    A listed path proved nothing: catalog entries can point at directories that are not on disk.
+    Only paths resolving inside the project or the skill directory count, so catalog wording cannot
+    make the pipeline read an unrelated file and report it as a consumed reference.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    candidate = Path(raw)
+    roots: list[Path | None] = [project_dir if project_dir else None, SKILL_DIR]
+    for root in roots:
+        if root is None:
+            continue
+        target = candidate if candidate.is_absolute() else root / candidate
+        try:
+            directory = root.resolve()
+            resolved = target.resolve()
+            resolved.relative_to(directory)
+        except (OSError, ValueError):
+            continue
+        try:
+            if not resolved.is_file():
+                continue
+            size = resolved.stat().st_size
+            # An empty asset has nothing to consume, and an oversized one is not read by this pipeline.
+            if not size or size > REFERENCE_FILE_MAX_BYTES:
+                continue
+            resolved.read_bytes()
+        except OSError:
+            continue
+        return True
+    return False
+
+
+def _readable_reference_files(values: list[str], project_dir: Path | None) -> list[str]:
+    return [item for item in values if _reference_file_was_read(item, project_dir)]
+
+
 def _lazy_load_reference_files(
     blueprint: dict[str, Any],
     reference_inventory: dict[str, list[str]],
+    *,
+    project_dir: Path | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     slides = blueprint.get("slides") if isinstance(blueprint, dict) else None
     selected_templates = [key for key in reference_inventory.keys()]
@@ -497,11 +547,12 @@ def _lazy_load_reference_files(
     deduped_all = _dedupe_templates(all_candidates)
 
     if not isinstance(slides, list):
-        return deduped_all, {
+        read_all = _readable_reference_files(deduped_all, project_dir)
+        return read_all, {
             "template_lookup_mode": TEMPLATE_LOOKUP_MODE,
-            "template_reference_files_loaded": len(deduped_all),
-            "template_reference_files_skipped": 0,
-            "template_lazy_load_hit_ratio": 1.0 if deduped_all else 0.0,
+            "template_reference_files_loaded": len(read_all),
+            "template_reference_files_skipped": len(deduped_all) - len(read_all),
+            "template_lazy_load_hit_ratio": 1.0 if read_all else 0.0,
             "template_lazy_load_warning": False,
             "template_lazy_load_warning_reason": None,
         }
@@ -514,8 +565,8 @@ def _lazy_load_reference_files(
         for needle in _reference_needles_for_layout(layout_tag):
             needed_names.add(needle)
 
-    loaded = [item for item in deduped_all if any(item.endswith(needle) for needle in needed_names)]
-    loaded = _dedupe_templates(loaded)
+    needed = _dedupe_templates([item for item in deduped_all if any(item.endswith(needle) for needle in needed_names)])
+    loaded = _readable_reference_files(needed, project_dir)
     skipped = max(0, len(deduped_all) - len(loaded))
     ratio = round((len(loaded) / len(deduped_all)), 4) if deduped_all else 0.0
 
@@ -540,6 +591,26 @@ def _lazy_load_reference_files(
             if per_slide_over_limit
             else None
         ),
+    }
+
+
+def _reference_read_metrics(
+    reference_pack: dict[str, Any],
+    reference_files: list[str],
+    project_dir: Path,
+) -> tuple[list[str], dict[str, Any]]:
+    """Keep only reference files whose bytes were read, and report the counts that prove it."""
+    listed = _dedupe_templates([str(item) for item in reference_files if str(item).strip()])
+    read = _readable_reference_files(listed, project_dir)
+    unread = max(0, len(listed) - len(read))
+    ratio = round((len(read) / len(listed)), 4) if listed else 0.0
+    return read, {
+        "template_lookup_mode": str(reference_pack.get("template_lookup_mode") or TEMPLATE_LOOKUP_MODE),
+        "template_reference_files_loaded": len(read),
+        "template_reference_files_skipped": unread,
+        "template_lazy_load_hit_ratio": ratio,
+        "template_lazy_load_warning": bool(reference_pack.get("template_lazy_load_warning", False)),
+        "template_lazy_load_warning_reason": reference_pack.get("template_lazy_load_warning_reason"),
     }
 
 
@@ -855,11 +926,13 @@ def _load_existing_reference_pack(path: Path) -> dict[str, Any] | None:
 
 
 def _reference_pack_templates(reference_pack: dict[str, Any]) -> list[dict[str, Any]]:
-    for key in ("references", "selected_templates"):
-        value = reference_pack.get(key)
-        if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)][:3]
-    return []
+    """The records the wording pass reads: the first three distinct records the pack holds.
+
+    Selecting on the first key that happens to be a list means an empty ``references`` hides a
+    ``selected_templates`` that carries wording, and the file then reads the pack's assets while
+    offering none of its statements. The record universe is the same one the read list works from.
+    """
+    return _reference_pack_records(reference_pack)[:3]
 
 
 def _reference_pack_template_ids(reference_pack: dict[str, Any]) -> list[str]:
@@ -878,37 +951,302 @@ def _reference_pack_template_ids(reference_pack: dict[str, Any]) -> list[str]:
     return _dedupe_templates(result)[:3]
 
 
+def _reference_pack_records(reference_pack: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every template record the pack holds, under either key, first appearance of a template winning.
+
+    Selection may write the same list twice (``references`` and ``selected_templates``) or split it, and a
+    record with no ``references`` key is still a record. Reading only the first key that happens to be
+    present is what let a pack whose assets sit in the second key be reported as holding none.
+    """
+    collected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for key in ("references", "selected_templates"):
+        value = reference_pack.get(key)
+        if not isinstance(value, list):
+            continue
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            marker = str(item.get("template_key") or "").strip() or f"#record{len(collected)}"
+            if marker in seen:
+                continue
+            seen.add(marker)
+            collected.append(item)
+    return collected
+
+
 def _reference_pack_files(reference_pack: dict[str, Any]) -> list[str]:
-    files = reference_pack.get("reference_files")
-    if isinstance(files, list):
-        return [str(item) for item in files if str(item).strip()]
-    refs: list[str] = []
-    for item in _reference_pack_templates(reference_pack):
-        raw = item.get("reference_files")
-        if isinstance(raw, list):
-            refs.extend(str(value) for value in raw if str(value).strip())
-    return _dedupe_templates(refs)
+    """Every path the pack names, from its top-level list and from every record under either key.
+
+    A path is an address the run can open, so the list the read pass works from is the union of the
+    places the pack names one: the top-level list, and all of ``references`` / ``selected_templates``
+    including records past the third and records that repeat a ``template_key``. Reading only the
+    first key that happens to be a list, or only the first three records, is what let a pack whose
+    assets sit elsewhere be reported as holding none -- and a record that repeats a template key is
+    still a place the same pack names an asset.
+    """
+    named: list[str] = []
+    top_level = reference_pack.get("reference_files")
+    if isinstance(top_level, list):
+        named.extend(str(item) for item in top_level if str(item).strip())
+    for key in ("references", "selected_templates"):
+        value = reference_pack.get(key)
+        if not isinstance(value, list):
+            continue
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            raw = item.get("reference_files")
+            if isinstance(raw, list):
+                named.extend(str(path) for path in raw if str(path).strip())
+    return _dedupe_templates(named)
 
 
-def _template_reference_principles(reference_pack: dict[str, Any]) -> list[str]:
+def _reference_pack_listed_paths(reference_pack: dict[str, Any]) -> list[str]:
+    """The paths the file prints: what the read pass kept, or, when it kept none, what the pack names.
+
+    The read pass writes back the paths it could open, so what it wrote is the file's list whenever it
+    wrote anything -- those are the addresses an executor can open. A pack whose every path failed to
+    open keeps its own top-level list, and a pack that never had one names its assets in its records:
+    both are still printed, because a reference the file holds back silently is worse than one it names
+    and counts as not read. In that branch none of the printed paths is openable, and the sentence above
+    the list says so with "0 read here".
+    """
+    top_level = reference_pack.get("reference_files")
+    if isinstance(top_level, list):
+        kept = [str(item) for item in top_level if str(item).strip()]
+        if kept:
+            return _dedupe_templates(kept)
+    return _reference_pack_files(reference_pack)
+
+
+def _within_reference_file_list_budget(paths: list[str], budget: int) -> tuple[list[str], int]:
+    """Keep the printed reference path list inside the room its section has, whole paths only.
+
+    The list is printed ahead of the pages' own strategy, in the same 5000-character window the drawing call
+    reads, and how long a path is depends on the directory tree of whoever authored the pack. A path is
+    dropped whole rather than cut: a part of a path is not an address the executor can open, so a half line
+    would be printed as a reference it holds and cannot use. The caller supplies the room that is left after
+    the sentence above the list is charged, because that sentence is part of the same block.
+
+    Returns the paths to print and how many the pack holds back.
+    """
+    kept: list[str] = []
+    used = 0
+    for path in paths:
+        # 3 is what "- " and the newline add to every emitted line.
+        if used + len(path) + 3 > budget:
+            continue
+        kept.append(path)
+        used += len(path) + 3
+    return kept, len(paths) - len(kept)
+
+
+def _reference_files_heading(recorded: int, read_count: int, shown: int, universe: int) -> str:
+    """One sentence, three numbers, each naming the set it counts.
+
+    The base form asks after ``recorded = read + not read``, so the counts add up to the number the
+    sentence prints instead of inviting a reader to sum two different populations. ``recorded`` comes from
+    the pack's own read metrics, which count paths no page layout needed as not read as well as paths that
+    could not be opened, so no word here claims which of the two happened. ``shown`` counts the lines the
+    file prints, and never the reads that took place.
+    """
+    if universe == 0 and recorded == 0:
+        return "- Reference files: the pack lists no path and the read pass recorded none"
+    if universe == 0:
+        return (
+            f"- Reference files ({recorded} path(s) recorded, {read_count} read here, "
+            "no path named in this pack's records)"
+        )
+    listed = f" of the {universe} listed" if shown < universe else ""
+    return (
+        f"- Reference files ({recorded} path(s) recorded, {read_count} read here; "
+        f"{shown}{listed} path(s) printed below):"
+    )
+
+
+# A reference statement may only be refused from a page when it explicitly names the drawing
+# device it offers. Keys are page_type values owned by generate_slide_plan.infer_page_type, so the
+# page side reuses the planner's classifier instead of a second vocabulary; values are the words a
+# catalog statement uses to name that device. Deliberately narrow -- generic wording such as
+# "evidence", "data" or "lane" names no device, so it is never a reason to refuse anything.
+# Matching stops at naming: whether wording asks for a device, as opposed to ruling it out, cannot
+# be settled by scanning text, so only the page's own layout decides that.
+REFERENCE_STATEMENT_DEVICES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("roadmap", ("timeline", "roadmap", "milestone", "时间线", "时间轴", "路线图", "里程碑")),
+    ("process", ("workflow", "process", "swimlane", "runway", "流程", "链路", "步骤", "泳道")),
+    ("comparison", ("comparison", "versus", "before-after", "对比", "比较")),
+    ("kpi", ("kpi", "chart", "指标", "图表", "关键数字")),
+    ("architecture", ("architecture", "layered", "架构", "层级")),
+    ("capability-map", ("capability map", "capability-map", "能力地图", "能力矩阵")),
+)
+
+
+def _statement_devices(text: str) -> tuple[str, ...]:
+    """Every drawing device a reference statement names, in vocabulary order; empty when it names none.
+
+    A statement can name two of them. Keeping only the first would refuse such a statement from a page
+    that does have the second structure, and would record a reason about a structure the page lacks.
+    """
+    lowered = str(text or "").lower()
+    named: list[str] = []
+    for page_type, names in REFERENCE_STATEMENT_DEVICES:
+        for name in names:
+            # Matching is exact, so 泳道 still names its device after a digit while "timeliness"
+            # never names a timeline. English plurals are not recognised: "processes" passes
+            # unscreened rather than being refused with a reason the statement never made, which is
+            # the cheaper mistake. The shipped catalogue has no plural device wording at all.
+            pattern = rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])" if name.isascii() else re.escape(name)
+            if re.search(pattern, lowered):
+                named.append(page_type)
+                break
+    return tuple(named)
+
+
+def _structural_relationship(layout_tag: str) -> str | None:
+    """The information structure the page's own layout establishes, None when it establishes none.
+
+    Deliberately not ``page_type`` from the planner: that field falls back to keywords inside the
+    page's own text, so a single word such as 阶段 turns an image-and-text page into a roadmap and the
+    reference screening would then endorse borrowing a timeline for a page that is not one. A page
+    whose layout says nothing about the structure gets no device, which is the conservative answer.
+    """
+    tag = str(layout_tag or "").strip()
+    mapped = PAGE_TYPE_BY_LAYOUT.get(tag)
+    if mapped:
+        return mapped
+    if tag.startswith("Grid-"):
+        return "capability-map"
+    if tag.startswith("Data-") or tag.startswith("Chart-"):
+        return "kpi"
+    return None
+
+
+def _reference_principle_pool(reference_pack: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand every selected reference into single statements, tagged with the devices each names.
+
+    Selection stores several statements in one field; keeping them fused would let one
+    device-bearing claim carry an unfit diagram onto pages that do not have it.
+    """
     if reference_pack.get("mode") == "free-design":
         return []
-    principles: list[str] = []
+    pool: list[dict[str, Any]] = []
     for item in _reference_pack_templates(reference_pack):
         template_key = str(item.get("template_key", "")).strip()
         if not template_key:
             continue
-        use_as = item.get("use_as")
-        strengths = item.get("visual_strengths")
-        fragments: list[str] = []
-        if isinstance(use_as, list) and use_as:
-            fragments.append("use for " + ", ".join(str(value) for value in use_as[:3]))
-        if isinstance(strengths, list) and strengths:
-            fragments.append("borrow " + ", ".join(str(value) for value in strengths[:3]))
-        if not fragments:
-            fragments.append("use for rhythm, hierarchy, and tone")
-        principles.append(f"{template_key}: {'; '.join(fragments)}")
-    return principles[:3]
+        # ``use_as`` wording is selection boilerplate that the selector stamps on every template,
+        # so it is kept as deck context but is not a borrowing decision this page could refuse.
+        for field, asset_specific in (("visual_strengths", True), ("use_as", False)):
+            raw = item.get(field)
+            if not isinstance(raw, list):
+                continue
+            for value in raw[:3]:
+                text = str(value).strip()
+                if text:
+                    pool.append(
+                        {
+                            "template_key": template_key,
+                            "text": text,
+                            "devices": _statement_devices(text),
+                            "asset_specific": asset_specific,
+                        }
+                    )
+    return pool
+
+
+def _page_reference_principles(
+    pool: list[dict[str, Any]],
+    page_structure: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split the reference pool into what this page borrows and what it refuses.
+
+    Only a statement that names a drawing device can be refused, and the only thing that can keep
+    such a statement is the structure the page's own layout establishes. Nothing is read out of the
+    page's prose: a word such as 时间线 appears in ordinary report wording for many reasons, and a
+    page that genuinely wants a timeline gets one through its layout. When the layout establishes no
+    structure, device wording is refused -- which withholds a suggestion, never a piece of content.
+    Statements that name no device are never a decision either way, so they pass through.
+    """
+    applied: list[dict[str, Any]] = []
+    withheld: list[dict[str, Any]] = []
+    for entry in pool:
+        if not entry["asset_specific"]:
+            continue
+        devices = entry["devices"]
+        names = " or ".join(devices)
+        if not devices:
+            applied.append(entry)
+            continue
+        if page_structure in devices:
+            applied.append(entry)
+            continue
+        refused = dict(entry)
+        if page_structure is None:
+            refused["reason"] = f"names the {names} structure, this page's layout establishes none"
+        else:
+            refused["reason"] = f"names the {names} structure, this page is {page_structure}"
+        withheld.append(refused)
+    return applied, withheld
+
+
+def _principle_groups_by_template(entries: list[dict[str, Any]], verb: str = "") -> list[tuple[str, int]]:
+    """Reference statements grouped per template, as the line to display and how many it carries.
+
+    The count travels with the line because the offer is spent line by line while what it withholds
+    from the prompt is statements, and several statements share one line.
+    """
+    groups: list[tuple[str, int]] = []
+    for template_key in _dedupe_templates([str(entry["template_key"]) for entry in entries]):
+        texts = [str(entry["text"]) for entry in entries if entry["template_key"] == template_key]
+        if texts:
+            groups.append((f"{template_key}: {verb}{', '.join(texts)}", len(texts)))
+    return groups
+
+
+def _principle_lines_by_template(entries: list[dict[str, Any]], verb: str = "") -> list[str]:
+    """Group reference statements per template for display, without re-deciding anything."""
+    return [line for line, _count in _principle_groups_by_template(entries, verb)]
+
+
+def _reference_offer_note(unsaid_statements: int) -> str:
+    return f"(reference statements not shown here: {unsaid_statements} more, all in reference_pack.json)"
+
+
+def _within_reference_offer_budget(
+    groups: list[tuple[str, int]], scope_note: str = ""
+) -> tuple[list[str], list[str]]:
+    """Keep the deck-wide reference offer inside a fixed slice of the prompt window, whole lines only.
+
+    The drawing call reads ``art_direction.md`` through a 5000-character window, and this offer sits ahead
+    of the pages' own strategy while drawing its size from the catalogue. Catalogue wording is authored text
+    of unbounded length, so an offer that prints all of it can push ``## Page Strategy`` and every per-page
+    instruction out of the prompt. Lines are dropped whole rather than cut: a half statement can lose the
+    device it names and read as another one. A line that does not fit is passed over instead of stopping
+    there, because a later template may still fit what the cap leaves.
+
+    Returns the lines to print and the notes that belong under them.
+    """
+    total_statements = sum(count for _line, count in groups)
+    notes = [scope_note] if scope_note else []
+    # The notes reporting what was dropped are part of the block they describe, so their bytes are charged
+    # before any line is chosen; charging their longest form keeps the block inside the cap whatever the
+    # counts turn out to be. 3 is what "- " and the newline add to every emitted line.
+    reserve = len(_reference_offer_note(total_statements)) + 3 + sum(len(note) + 3 for note in notes)
+    room = REFERENCE_OFFER_MAX_CHARS - reserve
+    kept: list[str] = []
+    used = 0
+    said = 0
+    for line, count in groups:
+        if used + len(line) + 3 > room:
+            continue
+        kept.append(line)
+        used += len(line) + 3
+        said += count
+    unsaid_statements = total_statements - said
+    if unsaid_statements:
+        notes.insert(0, _reference_offer_note(unsaid_statements))
+    return kept, notes
 
 
 def _context_keywords(outline: str, design_values: dict[str, str], blueprint: dict[str, Any]) -> str:
@@ -1118,6 +1456,7 @@ def _build_slide_visual_plan(
     blueprint: dict[str, Any],
     reference_files: list[str],
     *,
+    declared_main_structures: dict[int, str] | None = None,
     reference_pack: dict[str, Any] | None = None,
     design_story_plan: dict[str, Any] | None = None,
     style_route: dict[str, Any] | None = None,
@@ -1125,11 +1464,12 @@ def _build_slide_visual_plan(
     prompt_catalog_path: Path | None = None,
     layout_exploration: dict[str, Any] | None = None,
     layout_memory_path: Path | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     slides = blueprint.get("slides")
     if not isinstance(slides, list):
         raise ValueError("blueprint.json must contain slides array.")
     plan_slides: list[dict[str, Any]] = []
+    reference_tradeoffs: list[dict[str, Any]] = []
     total = len([s for s in slides if isinstance(s, dict)])
     visible_index = 0
     requires_style_drafts = (
@@ -1148,7 +1488,7 @@ def _build_slide_visual_plan(
                     tid = item
                 if isinstance(tid, str) and tid.strip():
                     draft_candidates.append(tid.strip())
-    template_principles = _template_reference_principles(reference_pack or {})
+    principle_pool = _reference_principle_pool(reference_pack or {})
     semantic_mapping = reference_pack.get("asset_semantic_mapping", {}) if isinstance(reference_pack, dict) else {}
     deck_profile = ""
     if isinstance(style_route, dict):
@@ -1251,12 +1591,38 @@ def _build_slide_visual_plan(
                 rejected_reason = "Candidate B rejected because candidate A had higher or equal fit."
         selected = candidate_archetypes[selected_idx]
         rejected = candidate_archetypes[1 - selected_idx]
+        if declared_main_structures is not None and sid in declared_main_structures:
+            declared_devices = _statement_devices(declared_main_structures[sid])
+            page_structure = declared_devices[0] if len(declared_devices) == 1 else None
+        else:
+            page_structure = _structural_relationship(layout_tag)
+        page_principles, withheld_principles = _page_reference_principles(
+            principle_pool,
+            page_structure,
+        )
+        page_principle_lines = _principle_lines_by_template(page_principles, "borrow ")
+        if page_principles or withheld_principles:
+            reference_tradeoffs.append(
+                {
+                    "slide_id": sid,
+                    "page_structure": page_structure or "unspecified",
+                    "applied": [str(entry["text"]) for entry in page_principles],
+                    "withheld": [
+                        {
+                            "template_key": str(entry["template_key"]),
+                            "text": str(entry["text"]),
+                            "reason": str(entry.get("reason", "")),
+                        }
+                        for entry in withheld_principles
+                    ],
+                }
+            )
         scene_route = classify_slide_scene(slide, deck_profile=deck_profile)
         execution_policy = build_execution_policy(scene_route, deck_profile=deck_profile)
         visual_contract = build_visual_contract(
             slide=slide,
             route=scene_route,
-            template_principles=template_principles,
+            template_principles=page_principle_lines,
         )
         acceptance_criteria = list(semantic_plan.get("acceptance_criteria") or [])
         if semantic_plan.get("visual_intent"):
@@ -1288,7 +1654,7 @@ def _build_slide_visual_plan(
             "hierarchy_strategy": _hierarchy_strategy_for_layout(layout_tag),
             "rhythm_role": _rhythm_role(visible_index, total, layout_tag),
             "reference_slides": _slide_reference_files(reference_files, layout_tag),
-            "template_reference_principles": template_principles,
+            "template_reference_principles": page_principle_lines,
             "variation_rule": selected["variation_rule"],
             "avoid": _avoid_list(layout_tag),
             "candidate_archetypes": candidate_archetypes,
@@ -1411,7 +1777,109 @@ def _build_slide_visual_plan(
             "anti_repeat_window": anti_repeat_window,
         },
         "slides": plan_slides,
-    }
+    }, reference_tradeoffs
+
+
+def _reference_selection_record(reference_pack: dict[str, Any]) -> str:
+    """Surface the selector's own why-chosen / why-refused record next to the chosen references.
+
+    The selector wrote ``selection_reason`` and ``rejected_candidates`` that nothing read, so a
+    reviewer could see which templates were picked but not why others were refused. The scoring
+    traces are capped: this file reaches the drawing prompt through a fixed window, and an
+    unbounded record would push the operational sections out of it.
+    """
+    reason = str(reference_pack.get("selection_reason") or "").strip()
+    lines = [f"- Selection rationale: {reason}" if reason else "- Selection rationale: (not recorded)"]
+    candidates = reference_pack.get("rejected_candidates")
+    rejected = [item for item in candidates if isinstance(item, dict)] if isinstance(candidates, list) else []
+    if not rejected:
+        lines.append("- Rejected resources: none recorded")
+    for item in rejected[:SELECTION_RECORD_MAX_REJECTED]:
+        key = str(item.get("template_key") or "").strip() or "(unnamed)"
+        why = str(item.get("reason") or "").strip() or "no reason recorded"
+        # The selector stores comparison traces, not business sentences; saying so keeps a reviewer
+        # from reading this line as a judgment about the customer's content.
+        lines.append(f"- Rejected resource {key}: {why} (recorded by template scoring)")
+    remaining = len(rejected) - SELECTION_RECORD_MAX_REJECTED
+    if remaining > 0:
+        lines.append(
+            f"- Rejected resources not shown here: {remaining} more, all in reference_pack.json rejected_candidates"
+        )
+    return "\n".join(lines)
+
+
+def _refused_quote(text: object) -> tuple[str, bool]:
+    """Identify a refused or borrowed statement rather than reprint it.
+
+    Measured on the shape the record was written for -- 60 pages of one structure, three selected
+    templates, three statements of 1200 characters each, all of them refused -- reprinting each statement in
+    full one line per page put 696 535 characters into ``art_direction.md`` and left one record line inside
+    the prompt window. The shortening is flagged so the record says where the whole wording lives, and the
+    original length travels with the quote because two catalogue sentences can share their first 120
+    characters, in which case two different decisions would print byte-identically.
+    """
+    value = str(text or "")
+    if len(value) <= TRADEOFF_QUOTE_MAX_CHARS:
+        return value, False
+    return f"{value[:TRADEOFF_QUOTE_MAX_CHARS].rstrip()} … ({len(value)} chars)", True
+
+
+def _reference_tradeoff_lines(tradeoffs: list[dict[str, Any]]) -> str:
+    """Record what each page borrows from the selected references and what it refuses.
+
+    Pages that reached the same decision share one line: a deck repeats its refusals page after page, and
+    one line per page both inflated the file and pushed the earlier pages' records out of the window the
+    drawing prompt reads. Two pages share a line only when they borrowed the same wording as well as
+    refusing the same. Borrowing was kept as a count, and a count alone lets a page that borrowed one
+    statement stand in for a page that borrowed a different one -- the line would then attribute a refusal
+    to pages that never made it.
+    """
+    if not tradeoffs:
+        return "- (none; no reference statement needed a page decision)"
+    grouped: dict[tuple[str, int, str, str], list[Any]] = {}
+    shortened = False
+    for record in tradeoffs:
+        page_structure = str(record.get("page_structure") or "")
+        applied = record.get("applied")
+        applied_texts = [str(item) for item in applied if str(item).strip()] if isinstance(applied, list) else []
+        applied_count = len(applied_texts)
+        borrowed_quotes = [_refused_quote(text) for text in applied_texts[:TRADEOFF_STATEMENTS_SHOWN]]
+        shortened = shortened or any(flag for _, flag in borrowed_quotes)
+        quotes = [f'"{value}"' for value, _flag in borrowed_quotes]
+        if applied_count > TRADEOFF_STATEMENTS_SHOWN:
+            quotes.append(f"and {applied_count - TRADEOFF_STATEMENTS_SHOWN} more")
+        borrowed = "; ".join(quotes)
+        withheld = record.get("withheld")
+        withheld_items = [item for item in withheld if isinstance(item, dict)] if isinstance(withheld, list) else []
+        refused_quotes = [_refused_quote(item.get("text")) for item in withheld_items]
+        shortened = shortened or any(flag for _, flag in refused_quotes)
+        refused = "; ".join(
+            f"\"{value}\" from {item.get('template_key')} ({item.get('reason')})"
+            for (value, _), item in zip(refused_quotes, withheld_items)
+        )
+        grouped.setdefault((page_structure, applied_count, borrowed, refused), []).append(record.get("slide_id"))
+    lines: list[str] = []
+    for (page_structure, applied_count, borrowed, refused), slide_ids in grouped.items():
+        shown = ", ".join(str(item) for item in slide_ids[:TRADEOFF_SLIDES_SHOWN])
+        hidden = len(slide_ids) - TRADEOFF_SLIDES_SHOWN
+        if hidden > 0:
+            shown += f", and {hidden} more page(s)"
+        word = "slide" if len(slide_ids) == 1 else "slides"
+        applied_part = f"applied {applied_count} reference statement(s)"
+        if borrowed:
+            applied_part += f": {borrowed}"
+        lines.append(f"- {word} {shown} ({page_structure}): {applied_part}; refused {refused or 'none'}")
+    lines.append(
+        f"- ({len(tradeoffs)} page(s) recorded across {len(grouped)} decision line(s); pages named only as "
+        "\"more pages\" share this line's decision, and any one page's own record re-derives from "
+        "blueprint.json layout tags plus this pack's reference records)"
+    )
+    if shortened:
+        lines.append(
+            "- (statements above are shortened to identify them; "
+            "full wording is in reference_pack.json)"
+        )
+    return "\n".join(lines)
 
 
 def _build_art_direction_markdown(
@@ -1421,6 +1889,7 @@ def _build_art_direction_markdown(
     blueprint: dict[str, Any],
     *,
     style_route: dict[str, Any] | None = None,
+    reference_tradeoffs: list[dict[str, Any]] | None = None,
 ) -> str:
     slides = [s for s in blueprint.get("slides", []) if isinstance(s, dict)]
     breakthrough, clarity = _breakthrough_and_clarity_slides(slides)
@@ -1448,16 +1917,47 @@ def _build_art_direction_markdown(
         template_line = "none (free-design)"
     else:
         template_line = ", ".join(template_ids)
-    ref_files = reference_pack.get("reference_files", [])
-    ref_lines = "\n".join(f"- {item}" for item in ref_files[:12]) if isinstance(ref_files, list) else "- (none)"
-    if not ref_lines:
-        ref_lines = "- (none)"
-    principles = _template_reference_principles(reference_pack)
-    principle_lines = (
-        "\n".join(f"- {item}" for item in principles)
-        if principles
-        else "- (none; free-design uses art_direction only)"
+    unique_paths = _dedupe_templates(_reference_pack_listed_paths(reference_pack))
+    unread_reference = reference_pack.get("template_reference_files_skipped")
+    read_reference = reference_pack.get("template_reference_files_loaded")
+    read_count = read_reference if isinstance(read_reference, int) and read_reference > 0 else 0
+    unread_count = unread_reference if isinstance(unread_reference, int) and unread_reference > 0 else 0
+    recorded = read_count + unread_count
+    # The sentence above the list is part of the block the cap pays for, so it is charged first, and it
+    # is charged in its longest form: dropping a path makes the sentence grow by the "k of the n listed"
+    # clause, which is longest when exactly one path is held back and the counts carry their full digits.
+    heading_reserve = len(
+        _reference_files_heading(recorded, read_count, max(0, len(unique_paths) - 1), len(unique_paths))
+    ) + 3
+    path_budget = max(0, REFERENCE_FILE_LIST_MAX_CHARS - heading_reserve)
+    shown_paths, omitted_paths = _within_reference_file_list_budget(unique_paths, path_budget)
+    ref_lines = "\n".join(f"- {item}" for item in shown_paths) if shown_paths else "- (none)"
+    reference_files_line = _reference_files_heading(recorded, read_count, len(shown_paths), len(unique_paths))
+    # No verb here on purpose: this list reaches every page, so phrasing it as an instruction
+    # would re-add the device a page just refused.
+    records_held = len(_reference_pack_records(reference_pack))
+    records_read = len(_reference_pack_templates(reference_pack))
+    scope_note = (
+        f"(reference wording is read from the first {records_read} of the pack's {records_held} template "
+        "records; the rest stay unread in reference_pack.json)"
+        if records_held > records_read
+        else ""
     )
+    offered_lines, offer_notes = _within_reference_offer_budget(
+        _principle_groups_by_template(_reference_principle_pool(reference_pack)), scope_note
+    )
+    offered_block = [f"- {item}" for item in offered_lines + offer_notes]
+    principle_lines = (
+        "\n".join(offered_block)
+        if offered_block
+        else (
+            "- (none; free-design uses art_direction only)"
+            if is_free_design
+            else "- (the selected references state no wording for the whole deck)"
+        )
+    )
+    tradeoff_lines = _reference_tradeoff_lines(list(reference_tradeoffs or []))
+    selection_record = _reference_selection_record(reference_pack)
     breakthrough_text = ", ".join(str(x) for x in breakthrough) if breakthrough else "none"
     clarity_text = ", ".join(str(x) for x in clarity) if clarity else "none"
     route_conf = (style_route or {}).get("confidence")
@@ -1509,9 +2009,12 @@ def _build_art_direction_markdown(
             "## Template References",
             f"- Selected templates: {template_line}",
             "- Borrow template principles, not slide layouts.",
-            "- Principle anchors:",
+            (
+                "- Reference statements on offer (each page borrows only what fits its own "
+                "relationship; see Template Reference Trade-off):"
+            ),
             principle_lines,
-            "- Reference files:",
+            reference_files_line,
             ref_lines,
             "",
             "## Page Strategy",
@@ -1521,6 +2024,14 @@ def _build_art_direction_markdown(
                 "- Breakthrough pages may take asymmetry and stronger contrast; "
                 "clarity pages prioritize readability and hierarchy."
             ),
+            "",
+            "## Template Reference Trade-off",
+            tradeoff_lines,
+            "",
+            # The scoring trace goes last and is capped: the drawing prompt reads this file through a
+            # fixed window, so a long why-refused list must not cost the pages their own strategy.
+            "## Reference Selection Record",
+            selection_record,
             "",
         ]
     ) + "\n"
@@ -1598,6 +2109,7 @@ def _build_style_drafts_payload(
 def generate_art_direction(
     project_dir: Path,
     *,
+    declared_main_structures: dict[int, str] | None = None,
     overwrite: bool = False,
     template: str | None = None,
     secondary_templates: list[str] | None = None,
@@ -1651,7 +2163,9 @@ def generate_art_direction(
     )
 
     reference_inventory = _collect_reference_inventory(primary, secondaries, project_dir, binding)
-    reference_files, lazy_load_metrics = _lazy_load_reference_files(blueprint, reference_inventory)
+    reference_files, lazy_load_metrics = _lazy_load_reference_files(
+        blueprint, reference_inventory, project_dir=project_dir
+    )
     catalog_path = template_catalog_path.resolve() if template_catalog_path else DEFAULT_TEMPLATE_CATALOG.resolve()
     use_template_catalog = catalog_path.exists() and (
         template_catalog_path is not None
@@ -1666,23 +2180,12 @@ def generate_art_direction(
         elif reference_pack.get("mode") == "free-design":
             primary = "free-design"
             secondaries = []
-        reference_files = _reference_pack_files(reference_pack)
-        # Existing pack may come from old flow; backfill metrics from current lazy-load selection.
-        loaded = len(reference_files)
-        lazy_load_metrics = {
-            "template_lookup_mode": str(reference_pack.get("template_lookup_mode") or TEMPLATE_LOOKUP_MODE),
-            "template_reference_files_loaded": _to_int(
-                reference_pack.get("template_reference_files_loaded", loaded),
-                loaded,
-            ),
-            "template_reference_files_skipped": _to_int(reference_pack.get("template_reference_files_skipped", 0), 0),
-            "template_lazy_load_hit_ratio": _to_float(
-                reference_pack.get("template_lazy_load_hit_ratio", 1.0 if loaded else 0.0),
-                1.0 if loaded else 0.0,
-            ),
-            "template_lazy_load_warning": bool(reference_pack.get("template_lazy_load_warning", False)),
-            "template_lazy_load_warning_reason": reference_pack.get("template_lazy_load_warning_reason"),
-        }
+        # Existing pack may come from old flow; keep only files whose bytes can actually be read.
+        reference_files, lazy_load_metrics = _reference_read_metrics(
+            reference_pack,
+            _reference_pack_files(reference_pack),
+            project_dir,
+        )
     elif use_template_catalog:
         reference_pack = build_reference_pack_from_catalog(
             project_dir,
@@ -1700,22 +2203,14 @@ def generate_art_direction(
         raw_secondaries = reference_pack.get("secondary_templates", [])
         secondaries = [str(item) for item in raw_secondaries] if isinstance(raw_secondaries, list) else []
         raw_reference_files = reference_pack.get("reference_files", [])
-        reference_files = [str(item) for item in raw_reference_files] if isinstance(raw_reference_files, list) else []
-        loaded = len(reference_files)
-        lazy_load_metrics = {
-            "template_lookup_mode": str(reference_pack.get("template_lookup_mode") or TEMPLATE_LOOKUP_MODE),
-            "template_reference_files_loaded": _to_int(
-                reference_pack.get("template_reference_files_loaded", loaded),
-                loaded,
-            ),
-            "template_reference_files_skipped": _to_int(reference_pack.get("template_reference_files_skipped", 0), 0),
-            "template_lazy_load_hit_ratio": _to_float(
-                reference_pack.get("template_lazy_load_hit_ratio", 1.0 if loaded else 0.0),
-                1.0 if loaded else 0.0,
-            ),
-            "template_lazy_load_warning": bool(reference_pack.get("template_lazy_load_warning", False)),
-            "template_lazy_load_warning_reason": reference_pack.get("template_lazy_load_warning_reason"),
-        }
+        listed_reference_files = (
+            [str(item) for item in raw_reference_files] if isinstance(raw_reference_files, list) else []
+        )
+        reference_files, lazy_load_metrics = _reference_read_metrics(
+            reference_pack,
+            listed_reference_files,
+            project_dir,
+        )
     else:
         reference_pack = _build_reference_pack(
             primary,
@@ -1726,6 +2221,14 @@ def generate_art_direction(
             style_route=style_route,
         )
     reference_pack.update(lazy_load_metrics)
+    # This list is what the executor re-sources from, so leaving unread paths in it beside counts
+    # that call them skipped would put two answers in one file. An empty result is not written back:
+    # formal planning stops a bound template whose reference list is empty, and the case that can
+    # actually reach here is an asset that exists but cannot be read (too large, or unreadable) --
+    # paths missing from disk are stopped earlier, at template selection. Silently turning
+    # "nothing could be read" into a failed deck is not this slice's call to make.
+    if reference_files:
+        reference_pack["reference_files"] = reference_files
     reference_pack["layout_exploration"] = layout_exploration
     execution_tokens = _merge_execution_tokens(
         _execution_tokens_from_style_route(style_route),
@@ -1745,9 +2248,10 @@ def generate_art_direction(
         blueprint,
         reference_pack=reference_pack,
     )
-    slide_visual_plan = _build_slide_visual_plan(
+    slide_visual_plan, reference_tradeoffs = _build_slide_visual_plan(
         blueprint,
         reference_files,
+        declared_main_structures=declared_main_structures,
         reference_pack=reference_pack,
         design_story_plan=design_story_plan,
         style_route=style_route,
@@ -1762,6 +2266,7 @@ def generate_art_direction(
         reference_pack,
         blueprint,
         style_route=style_route,
+        reference_tradeoffs=reference_tradeoffs,
     )
     style_drafts = _build_style_drafts_payload(
         style_route=style_route,

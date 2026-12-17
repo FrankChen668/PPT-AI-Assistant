@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import tempfile
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from workbench.formal_planning import apply_formal_planning_status, run_formal_planning
+from workbench.formal_planning import _skill_function, apply_formal_planning_status, run_formal_planning
 from workbench.page_director import direct_page
 from workbench.prompt_intake import compact_for_blueprint, normalize_prompt_intake, normalize_submission_prompt
 from workbench.state import add_event, load_status, save_status
@@ -136,6 +137,16 @@ def build_blueprint_content_fields(title: str, prompt: str, *, eyebrow: str | No
     return content
 
 
+def merge_iteration_note(prompt: object, iteration_note: object) -> str:
+    base = str(prompt or "").strip()
+    note = str(iteration_note or "").strip()
+    if not note:
+        return base
+    if not base:
+        return f"追加修改要求：\n{note}"
+    return f"{base}\n\n追加修改要求：\n{note}"
+
+
 def must_keep_claims_from_content(content_fields: dict[str, str]) -> list[str]:
     claims: list[str] = []
     for key in ("statement", "headline"):
@@ -170,6 +181,7 @@ def build_page_visual_contract(slide_id: int, title: str, prompt: str) -> dict:
             "body": {"x": 96, "y": 240, "w": 1088, "h": 360},
         },
         "text_budget": {"headline": clean_title[:80], "body": compact_prompt},
+        "text_capacity_safety_margin": 0.12,
         "deterministic_scaffold": {"allowed": False, "purpose": "AI authors SVG per page"},
         "must_avoid": ["foreignObject", "render_svg.py", "out-of-blueprint slides"],
         "pre_authoring_checks": ["read design_spec.md", "read blueprint.json", "read slide_visual_plan.json"],
@@ -279,14 +291,36 @@ def build_page_visual_plan(
     *,
     mode: str = "append_page",
     slide_no: int | None = None,
+    text_capacity_safety_margin: float = 0.12,
 ) -> dict:
     page_number = int(slide_no or slide_id)
     clean_title = normalize_page_title(page_number, title, prompt)
     compact_prompt = compact_page_body(prompt, 420) or DEFAULT_VISUAL_BRIEF
-    director = direct_page(title=clean_title, prompt=prompt, mode=mode)
+    director = direct_page(title=clean_title, prompt=prompt, mode=mode, page_type_hint=page_type)
     content_fields = build_blueprint_content_fields(clean_title, prompt)
     visual_contract = build_page_visual_contract(slide_id, clean_title, prompt)
+    visual_contract["text_capacity_safety_margin"] = text_capacity_safety_margin
     visual_contract.update(director["visual_contract_patch"])
+    evaluate_text_box_capacity = _skill_function("copyfit_contract", "evaluate_text_box_capacity")
+    text_capacity = {
+        "safety_margin": text_capacity_safety_margin,
+        "boxes": {
+            "headline": evaluate_text_box_capacity(
+                clean_title,
+                box_width_px=1088,
+                font_size_px=48,
+                max_lines=2,
+                safety_margin=text_capacity_safety_margin,
+            ),
+            "body": evaluate_text_box_capacity(
+                content_fields["body"],
+                box_width_px=1088,
+                font_size_px=22,
+                max_lines=10,
+                safety_margin=text_capacity_safety_margin,
+            ),
+        },
+    }
     density_budget = visual_contract.get("density_budget")
     if not isinstance(density_budget, dict):
         density_budget = {"max_text_nodes": 28, "max_body_lines": 10, "max_chars": 700}
@@ -315,6 +349,8 @@ def build_page_visual_plan(
         "must_keep_claims": must_keep_claims_from_content(content_fields),
         "rhythm_role": director["rhythm_role"],
         "argument_pattern": director["argument_pattern"],
+        "golden_reference": director["golden_reference"],
+        "text_capacity": text_capacity,
         "proof_objects": director["proof_objects"],
         "reference_slides": [],
         "variation_rule": director["variation_rule"],
@@ -551,6 +587,7 @@ def reindex_slide_plan_items(items: list, deleted_slide_id: int, id_key: str) ->
         next_item["slide_no"] = new_no
         next_item["title"] = default_title_after_reindex(str(next_item.get("title") or ""), old_index, new_no)
         next_items.append(next_item)
+    _sync_toc_page_numbers(next_items, id_key)
     return next_items
 
 
@@ -585,7 +622,236 @@ def reindex_slide_plan_items_after_insert(
         next_item = dict(inserted_item)
         next_item["slide_no"] = inserted_slide_no
         next_items.append(next_item)
+    _sync_toc_page_numbers(next_items, id_key)
     return next_items
+
+
+def _sync_toc_page_numbers(items: list, id_key: str = "slide_id") -> set[int]:
+    page_by_id = {
+        int(item.get(id_key) or item.get("id") or 0): index
+        for index, item in enumerate(items, start=1)
+        if isinstance(item, dict)
+    }
+    changed: set[int] = set()
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("toc_entries"), list):
+            continue
+        entries = []
+        for entry in item["toc_entries"]:
+            if not isinstance(entry, dict):
+                entries.append(entry)
+                continue
+            try:
+                target_id = int(entry.get("target_slide_id") or 0)
+            except (TypeError, ValueError):
+                entries.append(entry)
+                continue
+            if target_id not in page_by_id:
+                changed.add(int(item.get(id_key) or item.get("id") or 0))
+                continue
+            next_entry = dict(entry)
+            next_entry["page_no"] = page_by_id[target_id]
+            if next_entry != entry:
+                changed.add(int(item.get(id_key) or item.get("id") or 0))
+            entries.append(next_entry)
+        item["toc_entries"] = entries
+    return changed
+
+
+def _changed_toc_slide_ids(before: list, after: list, id_key: str = "slide_id") -> set[int]:
+    def by_id(rows: list) -> dict[int, Any]:
+        return {
+            int(item.get(id_key) or item.get("id") or 0): item.get("toc_entries")
+            for item in rows
+            if isinstance(item, dict) and isinstance(item.get("toc_entries"), list)
+        }
+
+    old, new = by_id(before), by_id(after)
+    return {slide_id for slide_id in old.keys() | new.keys() if old.get(slide_id) != new.get(slide_id)}
+
+
+def _invalidate_changed_toc_pages(target: Path, status: dict, slide_ids: set[int]) -> None:
+    if not slide_ids:
+        return
+    now = datetime.now().strftime("%Y%m%d%H%M%S%f")
+    for item in status.get("slides", []):
+        if not isinstance(item, dict) or int(item.get("slide_id") or 0) not in slide_ids:
+            continue
+        slide_id = int(item["slide_id"])
+        slide_no = int(item.get("slide_no") or 0)
+        item.update({
+            "has_svg": False,
+            "status": "waiting_codex",
+            "qa_status": "not_run",
+            "last_error": "目录页码已同步，请重新生成该目录页。",
+        })
+        if isinstance(item.get("candidate"), dict):
+            item["candidate"]["stale"] = True
+        archive = target / ".workbench_archive" / "stale-toc" / f"{now}_slide_{slide_id:06d}"
+        for folder in ("svg_output", "svg_final"):
+            source = target / folder / f"slide_{slide_no:02d}.svg"
+            if source.exists():
+                destination = archive / folder / source.name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                source.replace(destination)
+    status["project_status"] = "svg_partial"
+
+
+def _slide_artifact_paths(target: Path, slide_no: int) -> list[Path]:
+    stem = f"slide_{slide_no:02d}"
+    paths = [
+        target / folder / f"{stem}{suffix}"
+        for folder, suffix in (
+            ("svg_output", ".svg"),
+            ("svg_final", ".svg"),
+            ("agent_tasks", ".md"),
+            ("agent_tasks", ".json"),
+            ("executor_packets", ".json"),
+            ("executor_packets", ".md"),
+            ("exports/single-pages", ".pptx"),
+        )
+    ]
+    pages = target / "exports" / "single-pages"
+    paths.extend(pages.glob(f"{stem}--*.pptx"))
+    paths.extend((target / "revisions" / stem, pages / "_work" / stem))
+    return [path for path in paths if path.exists()]
+
+
+def _move_slide_artifacts(target: Path, old_order: list[int], new_order: list[int]) -> None:
+    if old_order == new_order:
+        return
+    no_by_id = {slide_id: index for index, slide_id in enumerate(old_order, start=1)}
+    new_no_by_id = {slide_id: index for index, slide_id in enumerate(new_order, start=1)}
+    staged: list[tuple[Path, Path, int, int]] = []
+    installed: list[tuple[Path, Path]] = []
+    with tempfile.TemporaryDirectory(prefix=".slide-reorder-", dir=target) as temporary:
+        stage_root = Path(temporary)
+        try:
+            for slide_id in old_order:
+                old_no = no_by_id[slide_id]
+                for source in _slide_artifact_paths(target, old_no):
+                    staged_path = stage_root / f"{slide_id}" / source.relative_to(target)
+                    staged_path.parent.mkdir(parents=True, exist_ok=True)
+                    source.replace(staged_path)
+                    staged.append((source, staged_path, old_no, new_no_by_id[slide_id]))
+            for source, staged_path, old_no, new_no in staged:
+                old_stem, new_stem = f"slide_{old_no:02d}", f"slide_{new_no:02d}"
+                relative = source.relative_to(target)
+                destination_parts = [
+                    part.replace(old_stem, new_stem) if old_stem in part else part
+                    for part in relative.parts
+                ]
+                destination = target.joinpath(*destination_parts)
+                if destination.exists():
+                    raise FileExistsError(f"Slide artifact destination already exists: {destination}")
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                staged_path.replace(destination)
+                installed.append((staged_path, destination))
+        except Exception:
+            for staged_path, destination in reversed(installed):
+                if destination.exists():
+                    destination.replace(staged_path)
+            for source, staged_path, _old_no, _new_no in reversed(staged):
+                if staged_path.exists():
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    staged_path.replace(source)
+            raise
+
+
+def reorder_slides_in_project(target: Path, slide_ids: list[int]) -> dict:
+    old_order = migrate_project_slide_identity(target)
+    if any(isinstance(slide_id, bool) or not isinstance(slide_id, (int, str)) or not str(slide_id).isdigit() for slide_id in slide_ids):
+        raise ValueError("slide_ids must contain only positive integer stable slide IDs.")
+    new_order = [int(slide_id) for slide_id in slide_ids]
+    if len(new_order) != len(old_order) or set(new_order) != set(old_order):
+        raise ValueError("slide_ids must be a complete permutation of the project's stable slide IDs.")
+    if new_order == old_order:
+        return {"slide_ids": old_order, "toc_pages_updated": [], "status": load_status(target)}
+
+    blueprint_path = target / "blueprint.json"
+    blueprint = read_blueprint(target)
+    blueprint_by_id = {int(item["id"]): item for item in blueprint["slides"]}
+    next_blueprint = deepcopy(blueprint)
+    next_blueprint["slides"] = [dict(blueprint_by_id[slide_id]) for slide_id in new_order]
+    for slide_no, item in enumerate(next_blueprint["slides"], start=1):
+        item["slide_no"] = slide_no
+        item["svg_path"] = f"svg_output/slide_{slide_no:02d}.svg"
+
+    prepared_structures: list[tuple[Path, dict]] = []
+    toc_changed: set[int] = set()
+    for path in (target / "slide_visual_plan.json", target / "slide_plan.json"):
+        payload = read_json(path, None)
+        if payload is None:
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("slides"), list):
+            raise ValueError(f"{path.name} must contain a slides list.")
+        rows = payload["slides"]
+        identities = [int(item.get("slide_id") or item.get("id") or 0) for item in rows if isinstance(item, dict)]
+        if len(identities) != len(rows) or set(identities) != set(old_order):
+            raise ValueError(f"{path.name} stable slide identities do not match blueprint; reorder is blocked.")
+        old_by_id = {identity: row for identity, row in zip(identities, rows)}
+        next_payload = deepcopy(payload)
+        next_rows = [dict(old_by_id[slide_id]) for slide_id in new_order]
+        for slide_no, item in enumerate(next_rows, start=1):
+            item["slide_no"] = slide_no
+            item["svg_path"] = f"svg_output/slide_{slide_no:02d}.svg"
+        toc_changed |= _sync_toc_page_numbers(next_rows)
+        next_payload["slides"] = next_rows
+        prepared_structures.append((path, next_payload))
+
+    status_path = target / "workbench_status.json"
+    status = load_status(target)
+    if not isinstance(status, dict) or not isinstance(status.get("slides"), list):
+        raise ValueError("workbench_status.json slides do not match blueprint; reorder is blocked.")
+    status_ids = [int(item.get("slide_id") or 0) for item in status["slides"] if isinstance(item, dict)]
+    if len(status_ids) != len(old_order) or set(status_ids) != set(old_order):
+        raise ValueError("workbench_status.json stable slide identities do not match blueprint; reorder is blocked.")
+    status_by_id = {int(item["slide_id"]): item for item in status["slides"]}
+    next_status = deepcopy(status)
+    next_status["slides"] = [dict(status_by_id[slide_id]) for slide_id in new_order]
+    for slide_no, item in enumerate(next_status["slides"], start=1):
+        item["slide_no"] = slide_no
+        item["svg_path"] = f"svg_output/slide_{slide_no:02d}.svg"
+        if int(item.get("slide_id") or 0) in toc_changed:
+            item["has_svg"] = False
+            item["status"] = "waiting_codex"
+            item["qa_status"] = "not_run"
+            item["last_error"] = "目录页页码已同步，请重新生成该目录页。"
+            if isinstance(item.get("candidate"), dict):
+                item["candidate"]["stale"] = True
+    next_status["slide_count"] = len(new_order)
+    next_status["project_status"] = "svg_partial" if any(not item.get("has_svg") for item in next_status["slides"]) else "svg_ready"
+    export = next_status.setdefault("export", {})
+    if isinstance(export, dict):
+        export.update({"status": "not_ready", "ready": False, "pptx_path": "", "last_returncode": None, "last_error": "页面顺序已更改，请重新检查并导出 PPT。"})
+
+    backups = {path: path.read_bytes() for path in [blueprint_path, *(path for path, _ in prepared_structures), status_path] if path.exists()}
+    _move_slide_artifacts(target, old_order, new_order)
+    try:
+        write_json(blueprint_path, next_blueprint)
+        for path, payload in prepared_structures:
+            write_json(path, payload)
+        apply_formal_planning_status(next_status, run_formal_planning(target))
+        save_status(target, next_status)
+    except Exception:
+        _move_slide_artifacts(target, new_order, old_order)
+        for path, content in backups.items():
+            path.write_bytes(content)
+        raise
+
+    clear_stale_delivery_artifacts(target)
+    for slide_id in toc_changed:
+        slide_no = new_order.index(slide_id) + 1
+        archived = target / ".workbench_archive" / "stale-toc" / f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}_slide_{slide_id:06d}"
+        for folder in ("svg_output", "svg_final"):
+            source = target / folder / f"slide_{slide_no:02d}.svg"
+            if source.exists():
+                destination = archived / folder / source.name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                source.replace(destination)
+    add_event(next_status, "slides_reordered", "Page order updated by stable slide identity.")
+    save_status(target, next_status)
+    return {"slide_ids": new_order, "toc_pages_updated": sorted(toc_changed), "status": next_status}
 
 
 def reindex_status_slides(target: Path, status_slides: list, deleted_slide_id: int) -> list:
@@ -800,11 +1066,13 @@ def delete_slide_from_project(target: Path, slide_id: int) -> dict:
 
     visual_path = target / "slide_visual_plan.json"
     visual_plan = read_json(visual_path, {})
+    old_visual_slides = visual_plan.get("slides", []) if isinstance(visual_plan, dict) else []
     if isinstance(visual_plan, dict):
         visual_slides = visual_plan.get("slides")
         if isinstance(visual_slides, list):
             visual_plan["slides"] = reindex_slide_plan_items(visual_slides, slide_id, "slide_id")
             write_json(visual_path, visual_plan)
+    toc_changed = _changed_toc_slide_ids(old_visual_slides, visual_plan.get("slides", []) if isinstance(visual_plan, dict) else [])
 
     slide_plan_path = target / "slide_plan.json"
     slide_plan = read_json(slide_plan_path, {})
@@ -822,6 +1090,7 @@ def delete_slide_from_project(target: Path, slide_id: int) -> dict:
     status["slides"] = reindex_status_slides(target, status_slides, slide_id)
     status["slide_count"] = len(status["slides"])
     status["project_status"] = "svg_partial" if status["slides"] else "project_created"
+    _invalidate_changed_toc_pages(target, status, toc_changed)
     export = status.setdefault("export", {})
     if isinstance(export, dict):
         export["status"] = "not_ready"
@@ -982,6 +1251,7 @@ def insert_slide_after_project(
     )
     visual_path = target / "slide_visual_plan.json"
     visual_plan = read_json(visual_path, {})
+    old_visual_slides = visual_plan.get("slides", []) if isinstance(visual_plan, dict) else []
     if not isinstance(visual_plan, dict):
         visual_plan = {}
     visual_slides = visual_plan.setdefault("slides", [])
@@ -990,6 +1260,7 @@ def insert_slide_after_project(
     visual_plan["slides"] = reindex_slide_plan_items_after_insert(
         visual_slides, inserted_slide_no, inserted_visual, "slide_id"
     )
+    toc_changed = _changed_toc_slide_ids(old_visual_slides, visual_plan["slides"])
     write_json(visual_path, visual_plan)
 
     slide_plan_path = target / "slide_plan.json"
@@ -1026,6 +1297,7 @@ def insert_slide_after_project(
     )
     status["slide_count"] = len(status["slides"])
     status["project_status"] = "svg_partial"
+    _invalidate_changed_toc_pages(target, status, toc_changed)
     export = status.setdefault("export", {})
     if isinstance(export, dict):
         export["status"] = "not_ready"
@@ -1057,6 +1329,9 @@ def update_page_authoring_evidence(
     prompt: str,
     content_handling: str = DEFAULT_CONTENT_HANDLING,
     page_style: str = DEFAULT_PAGE_STYLE,
+    *,
+    replace_content: bool | None = None,
+    iteration_note: str = "",
 ) -> tuple[dict, int]:
     page_type = require_page_type(page_type)
     content_handling = normalize_content_handling(content_handling)
@@ -1075,16 +1350,49 @@ def update_page_authoring_evidence(
     slide_no = slide_index + 1
     clean_prompt = normalize_submission_prompt(prompt)
     clean_title = normalize_page_title(slide_no, title, clean_prompt)
+    status = load_status(target) or build_initial_status_from_blueprint(target.name, target)
+    status_slides = status.setdefault("slides", [])
+    if not isinstance(status_slides, list):
+        raise ValueError("workbench_status.json slides must be a list.")
     slide = slides[slide_index]
     if not isinstance(slide, dict):
         slide = {}
         slides[slide_index] = slide
+    status_item = next((item for item in status_slides if int(item.get("slide_id") or 0) == slide_id), None)
+    blueprint_prompt = normalize_submission_prompt(str(slide.get("prompt") or ""))
+    if blueprint_prompt:
+        prior_prompt = blueprint_prompt
+    elif isinstance(status_item, dict) and "prompt" in status_item:
+        prior_prompt_source = status_item.get("prompt", "")
+        prior_prompt = normalize_submission_prompt(str(prior_prompt_source or ""))
+    else:
+        prior_prompt = blueprint_prompt
+    if replace_content is None:
+        status_prompt = normalize_submission_prompt(
+            str((status_item.get("prompt") if isinstance(status_item, dict) else "") or "")
+        )
+        if clean_prompt == status_prompt and clean_prompt != prior_prompt:
+            clean_prompt = prior_prompt
+        replace_content = clean_prompt != prior_prompt
     slide_content = slide.get("content")
     current_content: dict[str, Any] = slide_content if isinstance(slide_content, dict) else {}
-    next_content = {
-        **current_content,
-        **build_blueprint_content_fields(clean_title, clean_prompt),
-    }
+    if replace_content:
+        next_content = build_blueprint_content_fields(clean_title, clean_prompt)
+        for key in (
+            "claims",
+            "claim_boundary",
+            "acceptance_criteria",
+            "visual_intent",
+            "narrative_intent",
+            "conclusion",
+            "evidence",
+            "content_blocks",
+        ):
+            slide.pop(key, None)
+    else:
+        next_content = {**build_blueprint_content_fields(clean_title, clean_prompt), **current_content}
+        if clean_title != str(slide.get("title") or "").strip():
+            next_content["headline"] = clean_title
     slide.update(
         {
             "id": int(slide.get("id") or slide_id),
@@ -1093,14 +1401,24 @@ def update_page_authoring_evidence(
             "page_type": page_type,
             "content_handling": content_handling,
             "page_style": page_style,
-            "narrative_intent": str(
-                slide.get("narrative_intent")
-                or "Present this page clearly as part of a progressively authored deck."
+            "narrative_intent": (
+                "Present this page clearly as part of a progressively authored deck."
+                if replace_content
+                else str(
+                    slide.get("narrative_intent")
+                    or "Present this page clearly as part of a progressively authored deck."
+                )
             ),
             "content_density": str(slide.get("content_density") or "medium"),
             "content": next_content,
         }
     )
+    if replace_content:
+        slide["prompt"] = clean_prompt
+        slide.pop("features", None)
+        slide.pop("visual_page_type", None)
+        slide["layout_hint"] = str(slide.get("layout_tag") or DEFAULT_LAYOUT_TAG)
+        slide["content_density"] = "medium"
     write_json(target / "blueprint.json", blueprint)
 
     visual_path = target / "slide_visual_plan.json"
@@ -1141,63 +1459,77 @@ def update_page_authoring_evidence(
             mode="update_page",
             slide_no=slide_no,
         )
-        next_visual.update(
-            {
-                key: value
-                for key, value in visual_item.items()
-                if key
-                not in {
-                    "slide_id",
-                    "title",
-                    "page_type",
-                    "content_handling",
-                    "page_style",
-                    "layout_tag",
-                    "visual_brief",
-                    "page_type_decision",
-                    "circle_role",
-                    "selected_archetype",
-                    "visual_archetype",
-                    "composition_intent",
-                    "hierarchy_strategy",
-                    "rhythm_role",
-                    "argument_pattern",
-                    "proof_objects",
-                    "variation_rule",
-                    "layout_objective",
-                    "density_budget",
-                    "dominance_map",
-                    "must_keep_claims",
-                    "visual_contract",
-                    "page_prompt_pattern",
+        if replace_content:
+            next_visual.update(
+                {
+                    key: value
+                    for key, value in visual_item.items()
+                    if key
+                    in {
+                        "layout_tag",
+                        "scene_route",
+                        "execution",
+                        "execution_policy",
+                        "reference_slides",
+                        "template_reference_principles",
+                        "section_rhythm_role",
+                        "source_refs",
+                    }
                 }
-            }
-        )
+            )
+        else:
+            next_visual.update(
+                {
+                    key: value
+                    for key, value in visual_item.items()
+                    if key
+                    not in {
+                        "slide_id",
+                        "title",
+                        "page_type",
+                        "content_handling",
+                        "page_style",
+                        "layout_tag",
+                        "visual_brief",
+                        "page_type_decision",
+                        "circle_role",
+                        "selected_archetype",
+                        "visual_archetype",
+                        "composition_intent",
+                        "hierarchy_strategy",
+                        "rhythm_role",
+                        "argument_pattern",
+                        "proof_objects",
+                        "variation_rule",
+                        "layout_objective",
+                        "density_budget",
+                        "dominance_map",
+                        "must_keep_claims",
+                        "visual_contract",
+                        "page_prompt_pattern",
+                    }
+                }
+            )
         next_visual["slide_id"] = slide_id
         next_visual["title"] = clean_title
         next_visual["page_type"] = page_type
         next_visual["content_handling"] = content_handling
         next_visual["page_style"] = page_style
         next_visual["layout_tag"] = str(visual_item.get("layout_tag") or slide.get("layout_tag") or DEFAULT_LAYOUT_TAG)
-        next_visual["visual_brief"] = compact_page_body(clean_prompt, 420) or str(
-            visual_item.get("visual_brief") or DEFAULT_VISUAL_BRIEF
-        )
+        next_visual["visual_brief"] = compact_page_body(clean_prompt, 420) or DEFAULT_VISUAL_BRIEF
         next_visual["execution_policy"] = visual_item.get("execution_policy") or next_visual["execution_policy"]
         visual_item.clear()
         visual_item.update(next_visual)
     write_json(visual_path, visual_plan)
 
-    status = load_status(target) or build_initial_status_from_blueprint(target.name, target)
-    status_slides = status.setdefault("slides", [])
-    if not isinstance(status_slides, list):
-        raise ValueError("workbench_status.json slides must be a list.")
+    effective_prompt = merge_iteration_note(clean_prompt, iteration_note)
     status_item = next((item for item in status_slides if int(item.get("slide_id") or 0) == slide_id), None)
     if status_item is None:
         status_item = build_page_status(
             slide_id,
             page_type,
             clean_title,
-            clean_prompt,
+            effective_prompt,
             content_handling,
             page_style,
             slide_no=slide_no,
@@ -1210,7 +1542,7 @@ def update_page_authoring_evidence(
                 "page_type": page_type,
                 "content_handling": content_handling,
                 "page_style": page_style,
-                "prompt": clean_prompt,
+                "prompt": effective_prompt,
                 "status": "waiting_codex",
                 "slide_no": slide_no,
                 "svg_path": f"svg_output/slide_{slide_no:02d}.svg",

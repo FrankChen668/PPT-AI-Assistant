@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .svg_fragments import esc, pick_color
+from .svg_fragments import esc, format_data_value, pick_color
 
 
 def _points(values: list[float], width: int, height: int, *, top: float, bottom: float) -> list[tuple[float, float]]:
@@ -33,6 +33,7 @@ def render_line_chart_fragment(
     height: int = 220,
     data_palette: tuple[str, ...] | list[str] = (),
     title: str | None = None,
+    unit: str = "",
 ) -> str:
     vals = [float(v) for v in values]
     names = [str(item) for item in labels]
@@ -54,6 +55,12 @@ def render_line_chart_fragment(
     parts.append(f'<polyline points="{polyline}" fill="none" stroke="{color}" stroke-width="2"/>')
     for idx, (x, y) in enumerate(pts):
         parts.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="3" fill="{color}"/>')
+        value_y = y + 16 if y <= top + 16 else y - 8
+        value_label = f"{format_data_value(vals[idx])}{unit}"
+        parts.append(
+            f'<text data-role="value" x="{x:.2f}" y="{value_y:.2f}" font-size="11" '
+            f'text-anchor="middle" fill="#344054">{esc(value_label)}</text>'
+        )
         parts.append(
             f'<text x="{x:.2f}" y="{bottom + 14:.2f}" font-size="11" '
             f'text-anchor="middle" fill="#475467">{esc(names[idx])}</text>'

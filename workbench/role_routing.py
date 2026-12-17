@@ -3,10 +3,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from workbench.connections import DEFAULT_CONNECTIONS_PATH, _connection_api_key, _find_connection, _read_connections_file
+from workbench.connections import (
+    DEFAULT_CONNECTIONS_PATH,
+    _connection_snapshot,
+    _default_connection_snapshot,
+    _find_connection,
+    _read_connections_file,
+    validate_connection_base_url,
+)
 from workbench.generation_settings import (
     GenerationConfig,
-    default_model_for_provider,
     load_progressive_visualization_enabled,
 )
 
@@ -82,21 +88,26 @@ def update_role_routing(path: Path | None, roles_payload: object, connections_pa
 def _config_from_connection(
     record: dict,
     model_id: str,
+    api_key: str,
     settings_path: Path | None = None,
     model_source: str = "role_routing",
 ) -> GenerationConfig:
     provider = str(record.get("provider") or "")
+    base_url = validate_connection_base_url(
+        record.get("base_url"), required=provider == "openai_compatible"
+    )
     stored_models = [str(item) for item in record.get("models") or [] if str(item or "").strip()]
-    model = model_id or (stored_models[0] if stored_models else "") or default_model_for_provider(provider)
+    model = model_id or (stored_models[0] if stored_models else "")
     return GenerationConfig(
-        api_key=_connection_api_key(record),
+        api_key=api_key,
         model=model,
         provider=provider,
-        base_url=str(record.get("base_url") or ""),
+        base_url=base_url,
         api_key_source=f"connection:{record.get('id')}",
         model_source=model_source,
         # 角色路由只替换模型与密钥来源，全局渐进可视化开关必须原样继承。
         progressive_visualization_enabled=load_progressive_visualization_enabled(settings_path),
+        supports_vision=record.get("supports_vision") is True,
     )
 
 
@@ -105,23 +116,18 @@ def _default_connection_config(
     connections_path: Path | None,
     settings_path: Path | None,
 ) -> GenerationConfig | None:
-    """C08-b：角色未配路由时，默认取第一个已启用且带模型列表的连接；无候选时回落旧体系。"""
-    data = _read_connections_file(connections_path or DEFAULT_CONNECTIONS_PATH)
-    record = next(
-        (
-            item
-            for item in data["connections"]
-            if item.get("enabled", True) and any(str(model or "").strip() for model in item.get("models") or [])
-        ),
-        None,
-    )
-    if record is None:
+    """角色未配路由时取首个启用连接；完全没有连接时才回落旧体系。"""
+    snapshot = _default_connection_snapshot(connections_path or DEFAULT_CONNECTIONS_PATH)
+    if snapshot is None:
         return None
-    config = _config_from_connection(record, "", settings_path=settings_path, model_source="default_connection")
+    record, api_key = snapshot
+    config = _config_from_connection(
+        record, "", api_key, settings_path=settings_path, model_source="default_connection"
+    )
     if not config.configured():
         raise ValueError(
             f"Default connection {record.get('id')} for {role} "
-            f"has empty API key env {record.get('api_key_env') or ''}."
+            f"has no API key configured (api_key_env={record.get('api_key_env') or '(未设置)'})."
         )
     return config
 
@@ -141,17 +147,21 @@ def resolve_role_config(
     if not entry["connection_id"]:
         # C08-b：未配路由 → 默认启用连接 → 旧体系兜底（返回 None 由调用方走 load_generation_config）。
         return _default_connection_config(role, connections_path, settings_path)
-    data = _read_connections_file(connections_path or DEFAULT_CONNECTIONS_PATH)
     try:
-        record = _find_connection(data, entry["connection_id"])
+        record, api_key = _connection_snapshot(connections_path or DEFAULT_CONNECTIONS_PATH, entry["connection_id"])
     except KeyError:
         raise ValueError(f"Role routing for {role} points to a missing connection: {entry['connection_id']}.") from None
     if not record.get("enabled", True):
         raise ValueError(f"Role routing for {role} points to a disabled connection: {entry['connection_id']}.")
-    config = _config_from_connection(record, entry["model_id"], settings_path=settings_path)
+    config = _config_from_connection(record, entry["model_id"], api_key, settings_path=settings_path)
+    if not config.model:
+        raise ValueError(
+            f"Role routing for {role} points to connection {entry['connection_id']} "
+            "that is waiting for a model to be configured."
+        )
     if not config.configured():
         raise ValueError(
             f"Role routing for {role} points to connection {entry['connection_id']} "
-            f"whose API key env {record.get('api_key_env') or ''} is empty."
+            f"whose API key is not configured (api_key_env={record.get('api_key_env') or '(未设置)'})."
         )
     return config

@@ -218,12 +218,13 @@ def render_with_browser(svg_file: Path, png_file: Path) -> Exception | None:
 
 
 def render_svg_to_png(svg_file: Path, png_file: Path) -> None:
-    cairo_error = render_with_cairosvg(svg_file, png_file)
-    if cairo_error is None:
-        return
-
+    # CairoSVG only selects the first font family; browsers honor CSS font fallback.
     browser_error = render_with_browser(svg_file, png_file)
     if browser_error is None:
+        return
+
+    cairo_error = render_with_cairosvg(svg_file, png_file)
+    if cairo_error is None:
         return
 
     svglib_error = render_with_svglib_pdf(svg_file, png_file)

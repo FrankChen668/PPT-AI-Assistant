@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 import time
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from workbench.page_authoring import merge_iteration_note
 from workbench.formal_planning import ensure_formal_planning
 from workbench.quality_issue_log import (
     append_quality_issue_record,
@@ -15,6 +21,9 @@ from workbench.quality_issue_log import (
 )
 from workbench.quality_policy import TEXT_LAYOUT_FINDING_CODES, finding_requires_regeneration
 from workbench.recommendations import summarize_preflight_blockers
+from workbench.status_service import build_delivery_contract_state
+from workbench.state import resolve_slide_candidate_path
+from workbench.svg_direct_edit import SvgDirectEditError, apply_svg_operations
 
 
 def _reason_code_from_text(raw: object, *, fallback: str = "unknown") -> str:
@@ -101,86 +110,6 @@ def _slide_generation_already_active(slide: dict[str, Any] | None) -> bool:
     return status in {"queued", "running", "generating"} or phase in {"queued", "starting", "running", "retrying"}
 
 
-def _export_placeholder_slide_ids(readiness: dict[str, Any]) -> list[int]:
-    raw = readiness.get("placeholder_slides") or readiness.get("missing_slides") or []
-    if not isinstance(raw, list):
-        return []
-    slide_ids: list[int] = []
-    seen: set[int] = set()
-    for item in raw:
-        try:
-            slide_id = int(item)
-        except (TypeError, ValueError):
-            continue
-        if slide_id <= 0 or slide_id in seen:
-            continue
-        slide_ids.append(slide_id)
-        seen.add(slide_id)
-    return slide_ids
-
-
-def _temporary_export_placeholder_svg(slide_id: int) -> str:
-    title = f"第 {slide_id} 页未生成"
-    body = "请在工作台处理后重新导出。"
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" data-workbench-export-placeholder="true">
-  <metadata>workbench-export-placeholder slide_{slide_id:02d}</metadata>
-  <rect width="1280" height="720" fill="#F8FAFC"/>
-  <rect x="84" y="84" width="1112" height="552" rx="24" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2" stroke-dasharray="16 12"/>
-  <text x="640" y="330" text-anchor="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="42" font-weight="700" fill="#334155">{title}</text>
-  <text x="640" y="390" text-anchor="middle" font-family="Microsoft YaHei, Arial, sans-serif" font-size="24" fill="#64748B">{body}</text>
-</svg>
-"""
-
-
-def _is_temporary_export_placeholder(path: Path) -> bool:
-    if not path.exists():
-        return False
-    try:
-        return "workbench-export-placeholder" in path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return False
-
-
-def _install_temporary_export_placeholders(project_path: Path, slide_ids: list[int]) -> list[Path]:
-    svg_dir = project_path / "svg_output"
-    final_dir = project_path / "svg_final"
-    svg_dir.mkdir(parents=True, exist_ok=True)
-    created: list[Path] = []
-    for slide_id in slide_ids:
-        output_path = svg_dir / f"slide_{slide_id:02d}.svg"
-        final_path = final_dir / f"slide_{slide_id:02d}.svg"
-        if output_path.exists() and not _is_temporary_export_placeholder(output_path):
-            continue
-        if final_path.exists() and not _is_temporary_export_placeholder(final_path):
-            continue
-        output_path.write_text(_temporary_export_placeholder_svg(slide_id), encoding="utf-8")
-        created.append(output_path)
-    return created
-
-
-def _cleanup_temporary_export_placeholders(paths: list[Path]) -> None:
-    for path in paths:
-        candidates = [path]
-        if path.parent.name == "svg_output":
-            candidates.append(path.parent.parent / "svg_final" / path.name)
-        for candidate in candidates:
-            try:
-                if _is_temporary_export_placeholder(candidate):
-                    candidate.unlink()
-            except OSError:
-                continue
-
-
-def _merge_iteration_note(prompt: object, iteration_note: object) -> str:
-    base = str(prompt or "").strip()
-    note = str(iteration_note or "").strip()
-    if not note:
-        return base
-    if not base:
-        return f"追加修改要求：\n{note}"
-    return f"{base}\n\n追加修改要求：\n{note}"
-
-
 def _handle_slide_generation_failure(
     handler: Any,
     srv: Any,
@@ -252,6 +181,8 @@ def _strict_warning_gate_failed(stdout: object, stderr: object, summary: object)
 def _strict_quality_gate_failed(stdout: object, stderr: object, summary: object) -> bool:
     text = "\n".join(str(item or "") for item in (stdout, stderr, summary)).lower()
     if _strict_warning_gate_failed(stdout, stderr, summary):
+        return True
+    if "draft export eligible: planning-content-overload" in text:
         return True
     if "layout lint failed" in text:
         return True
@@ -381,7 +312,7 @@ def _slide_layout_regeneration_findings(target: Path, slide_id: int) -> list[dic
     return findings
 
 
-def handle_slide_qa(handler: Any, name: str, slide_id: int) -> bool:
+def handle_slide_qa(handler: Any, name: str, slide_id: int, *, respond: bool = True) -> bool | dict[str, Any]:
     from workbench import server as srv
 
     target = srv.project_dir(name)
@@ -411,7 +342,14 @@ def handle_slide_qa(handler: Any, name: str, slide_id: int) -> bool:
         )
     qa_started_perf = time.perf_counter()
     try:
-        qa = srv.run_slide_qa(srv.SlideQaRequest(project=name, slide_id=slide_no, snapshots=True))
+        qa = srv.run_slide_qa(
+            srv.SlideQaRequest(
+                project=name,
+                slide_id=slide_no,
+                snapshots=True,
+                project_path=srv.project_path_override(name),
+            )
+        )
     except Exception as exc:
         safe_error = _safe_error_text(srv, exc)
         srv.record_page_event_for_project(
@@ -524,6 +462,8 @@ def handle_slide_qa(handler: Any, name: str, slide_id: int) -> bool:
         pass
     srv.add_event(status, "slide_qa", f"Slide {slide_id} QA {'passed' if qa_effective_ok else 'failed'}.")
     srv.save_status(target, status)
+    if not respond:
+        return result
     srv.json_response(
         handler,
         srv.ok("qa completed" if qa_effective_ok else "qa failed", project=name, data=result),
@@ -531,12 +471,173 @@ def handle_slide_qa(handler: Any, name: str, slide_id: int) -> bool:
     return True
 
 
-def handle_slide_auto_generate(handler: Any, name: str, slide_id: int, payload: dict[str, Any]) -> bool:
+def handle_slide_candidate_accept(handler: Any, name: str, slide_id: int) -> bool:
     from workbench import server as srv
 
     target = srv.project_dir(name)
+    with srv.project_structure_lock(name):
+        status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
+        slide = _find_slide_state(status, slide_id)
+        candidate = slide.get("candidate") if isinstance(slide, dict) else None
+        candidate_path = resolve_slide_candidate_path(target, candidate) if isinstance(candidate, dict) else None
+        if not candidate_path or not candidate_path.is_file():
+            srv.json_response(handler, srv.fail("没有可采用的候选版本。"), 404)
+            return True
+        busy = srv.structure_mutation_busy_context(target, status)
+        if busy:
+            handler._json_error(409, code="candidate_accept_blocked", message="页面正在生成、检查或导出，请完成后再采用候选版本。", context={"project": name, "slide_id": slide_id, **busy})
+            return True
+        slide_no = srv.slide_no_for_identity(target, slide_id)
+        official = srv.slide_path(target, slide_no, "svg_output")
+        current_hash = hashlib.sha256(official.read_bytes()).hexdigest() if official.is_file() else ""
+        if current_hash != str(candidate.get("base_hash") or ""):
+            handler._json_error(409, code="candidate_base_conflict", message="页面在生成期间已更新，请放弃候选版后基于最新版重试。", context={"project": name, "slide_id": slide_id})
+            return True
+
+        candidate_bytes = candidate_path.read_bytes()
+        srv.backup_slide_revision(target, slide_no, "before-candidate-accept")
+        previous_mtime_ns = official.stat().st_mtime_ns
+        replacement = official.with_name(f".{official.stem}.{uuid.uuid4().hex}.candidate.tmp.svg")
+        replacement.write_bytes(candidate_bytes)
+        replacement.replace(official)
+        stamp_ns = max(time.time_ns(), previous_mtime_ns + 1)
+        os.utime(official, ns=(stamp_ns, stamp_ns))
+        slide.pop("candidate", None)
+        slide.pop("candidate_error", None)
+        slide.update({
+            "has_svg": True,
+            "status": "svg_ready",
+            "qa_status": "not_run",
+            "last_error": "",
+            "last_error_code": "",
+            "generation_completed_at": srv.iso_now(),
+            "lock_updated_at": srv.iso_now(),
+        })
+        status["project_status"] = "svg_ready" if all(item.get("has_svg") for item in status.get("slides", [])) else "svg_partial"
+        export = status.get("export")
+        if isinstance(export, dict):
+            export.update({"ready": False, "stale": True, "status": "stale"})
+        status["delivery_approved"] = False
+        srv.add_event(status, "slide_candidate_accepted", f"Accepted candidate for slide {slide_id}.")
+        srv.save_status(target, status)
+        candidate_path.unlink(missing_ok=True)
+    review_invalidated = srv.invalidate_slide_review_for_project(name, slide_id)
+    srv.json_response(handler, srv.ok("候选版本已采用", name, {"slide_id": slide_id, "review_invalidated": review_invalidated}))
+    return True
+
+
+def handle_slide_candidate_reject(handler: Any, name: str, slide_id: int) -> bool:
+    from workbench import server as srv
+
+    target = srv.project_dir(name)
+    with srv.project_structure_lock(name):
+        status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
+        slide = _find_slide_state(status, slide_id)
+        if not isinstance(slide, dict):
+            srv.json_response(handler, srv.fail("页面不存在。"), 404)
+            return True
+        candidate = slide.get("candidate") if isinstance(slide.get("candidate"), dict) else None
+        candidate_path = resolve_slide_candidate_path(target, candidate) if candidate else None
+        if candidate_path:
+            candidate_path.unlink(missing_ok=True)
+        slide.pop("candidate", None)
+        slide.pop("candidate_error", None)
+        srv.add_event(status, "slide_candidate_rejected", f"Rejected candidate for slide {slide_id}.")
+        srv.save_status(target, status)
+    srv.json_response(handler, srv.ok("候选版本已放弃", name, {"slide_id": slide_id}))
+    return True
+
+
+def handle_slide_svg_elements(handler: Any, name: str, slide_id: int, payload: dict[str, Any]) -> bool:
+    from workbench import server as srv
+
+    base_hash = str(payload.get("base_hash") or "").strip().lower()
+    if not re.fullmatch(r"[a-f0-9]{64}", base_hash):
+        handler._json_error(400, code="svg_edit_base_hash_required", message="页面版本信息缺失，请刷新后重试。", context={"project": name, "slide_id": slide_id})
+        return True
+
+    target = srv.project_dir(name)
+    review_invalidated = False
+    with srv.project_structure_lock(name):
+        status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
+        slide = _find_slide_state(status, slide_id)
+        if not isinstance(slide, dict):
+            srv.json_response(handler, srv.fail("本页不存在。"), 404)
+            return True
+        busy = srv.structure_mutation_busy_context(target, status)
+        if busy:
+            handler._json_error(409, code="svg_edit_blocked", message="页面正在生成或导出，请稍后再调整。", context={"project": name, "slide_id": slide_id, **busy})
+            return True
+        slide_no = srv.slide_no_for_identity(target, slide_id)
+        official = srv.slide_path(target, slide_no, "svg_output")
+        if not official.is_file():
+            srv.json_response(handler, srv.fail("本页还没有可直接编辑的 SVG。"), 404)
+            return True
+        original = official.read_bytes()
+        current_hash = hashlib.sha256(original).hexdigest()
+        if current_hash != base_hash:
+            handler._json_error(409, code="svg_edit_conflict", message="页面已更新，请刷新画布后重试。", context={"project": name, "slide_id": slide_id})
+            return True
+        try:
+            updated = apply_svg_operations(original, payload.get("operations"))
+        except SvgDirectEditError as exc:
+            handler._json_error(422, code=exc.code, message=str(exc), context={"project": name, "slide_id": slide_id})
+            return True
+        if updated == original:
+            srv.json_response(handler, srv.ok("页面没有变化", name, {"slide_id": slide_id, "base_hash": current_hash, "revision": "", "changed": False}))
+            return True
+
+        revision = srv.backup_slide_revision(target, slide_no, "before-canvas-direct-edit")
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{official.name}.", suffix=".tmp", dir=official.parent)
+        try:
+            with os.fdopen(fd, "wb") as temporary:
+                temporary.write(updated)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary_name, official)
+        finally:
+            Path(temporary_name).unlink(missing_ok=True)
+
+        updated_at = datetime.now().astimezone().isoformat(timespec="microseconds")
+        slide.update({
+            "status": "svg_ready",
+            "qa_status": "not_run",
+            "last_error": "",
+            "revision_count": int(slide.get("revision_count") or 0) + 1,
+            "svg_edited_at": updated_at,
+            "lock_updated_at": updated_at,
+            "updated_at": updated_at,
+        })
+        export = status.get("export")
+        if isinstance(export, dict):
+            export.update({"ready": False, "stale": True, "status": "stale"})
+        status["delivery_approved"] = False
+        srv.add_event(status, "slide_canvas_direct_edit", f"Directly edited slide {slide_id}.")
+        srv.save_status(target, status)
+        review_invalidated = srv.invalidate_slide_review_for_project(name, slide_id)
+
+    srv.json_response(
+        handler,
+        srv.ok("页面已保存", name, {
+            "slide_id": slide_id,
+            "base_hash": hashlib.sha256(updated).hexdigest(),
+            "revision": revision,
+            "changed": True,
+            "review_invalidated": review_invalidated,
+        }),
+    )
+    return True
+
+
+def handle_slide_auto_generate(handler: Any, name: str, slide_id: int, payload: dict[str, Any]) -> bool:
+    from workbench import server as srv
+    from workbench.prompt_intake import normalize_submission_prompt
+
+    target = srv.project_dir(name)
+    candidate_mode = payload.get("candidate") is True
     status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
     active_slide = _find_slide_state(status, slide_id)
+    active_slide = active_slide if isinstance(active_slide, dict) else {}
     if _slide_generation_already_active(active_slide):
         srv.record_page_event_for_project(
             name,
@@ -567,7 +668,7 @@ def handle_slide_auto_generate(handler: Any, name: str, slide_id: int, payload: 
         return True
     request_started_at = srv.iso_now()
     request_started_perf = time.perf_counter()
-    srv.record_page_event_for_project(
+    requested_event = srv.record_page_event_for_project(
         name,
         slide_id,
         "slide_generate_requested",
@@ -576,6 +677,8 @@ def handle_slide_auto_generate(handler: Any, name: str, slide_id: int, payload: 
         started_at=request_started_at,
         payload={"concurrency_limit": srv.SLIDE_GENERATION_CONCURRENCY_LIMIT},
     )
+    generation_request_id = requested_event.get("id")
+    srv.reset_provider_request_records()
     semaphore, acquired, waited_sec = srv.acquire_generation_slot(name)
     if not acquired:
         srv.record_page_event_for_project(
@@ -613,16 +716,46 @@ def handle_slide_auto_generate(handler: Any, name: str, slide_id: int, payload: 
         )
         return True
     with srv.project_structure_lock(name):
+        status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
+        active_slide = _find_slide_state(status, slide_id)
+        if not isinstance(active_slide, dict):
+            semaphore.release()
+            raise ValueError(f"Slide identity {slide_id} does not exist.")
         slide_no = srv.slide_no_for_identity(target, slide_id)
+        generation_svg_path = target / "svg_output" / f"slide_{slide_no:02d}.svg"
+        if candidate_mode and not generation_svg_path.is_file():
+            semaphore.release()
+            handler._json_error(409, code="candidate_requires_existing_svg", message="请先生成本页，再创建候选版本。", context={"project": name, "slide_id": slide_id})
+            return True
+        previous_svg_bytes = generation_svg_path.read_bytes() if generation_svg_path.exists() else None
         if any(key in payload for key in {"page_type", "title", "prompt", "iteration_note", "content_handling", "page_style"}):
+            blueprint_slide = srv.read_blueprint(target)["slides"][slide_no - 1]
+            previous_prompt = normalize_submission_prompt(
+                str((blueprint_slide.get("prompt") if "prompt" in blueprint_slide else active_slide.get("prompt")) or "")
+            )
+            base_prompt = normalize_submission_prompt(
+                str(payload.get("prompt") if "prompt" in payload else previous_prompt)
+            )
+            iteration_note = str(payload.get("iteration_note") or "")
+            replace_content = "prompt" in payload and base_prompt != previous_prompt
             status, _ = srv.update_page_authoring_evidence(
                 target,
                 slide_id,
-                page_type=str(payload.get("page_type") or "content"),
-                title=str(payload.get("title") or ""),
-                prompt=_merge_iteration_note(payload.get("prompt"), payload.get("iteration_note")),
-                content_handling=str(payload.get("content_handling") or ""),
-                page_style=str(payload.get("page_style") or ""),
+                page_type=str(payload.get("page_type") or active_slide.get("page_type") or "content"),
+                title=str(payload.get("title") if "title" in payload else active_slide.get("title") or ""),
+                prompt=base_prompt,
+                content_handling=str(
+                    payload.get("content_handling")
+                    if "content_handling" in payload
+                    else active_slide.get("content_handling") or ""
+                ),
+                page_style=str(
+                    payload.get("page_style")
+                    if "page_style" in payload
+                    else active_slide.get("page_style") or ""
+                ),
+                replace_content=replace_content,
+                iteration_note=iteration_note,
             )
             srv.save_status(target, status)
         status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
@@ -656,15 +789,29 @@ def handle_slide_auto_generate(handler: Any, name: str, slide_id: int, payload: 
     )
     try:
         max_attempts = 3
+        attempt_seq = 1
         for attempt in range(1, max_attempts + 1):
             try:
-                result = srv.auto_generate_slide(
-                    name,
-                    target,
-                    slide_id,
-                    config=srv.resolve_role_generation_config(generation_role),
-                    overwrite=True,
-                )
+                try:
+                    result = srv.auto_generate_slide(
+                        name,
+                        target,
+                        slide_id,
+                        config=srv.resolve_role_generation_config(generation_role),
+                        overwrite=True,
+                        candidate=candidate_mode,
+                        **({"polish_effort": payload["polish_effort"]} if "polish_effort" in payload else {}),
+                    )
+                finally:
+                    # Materialize this subcall's provider receipts before the next outer retry starts,
+                    # because the next subcall resets the run trace.
+                    if generation_request_id is not None:
+                        attempt_seq = srv.record_provider_request_telemetry_for_slide(
+                            name,
+                            slide_id,
+                            generation_request_id,
+                            first_attempt_seq=attempt_seq,
+                        )["next_attempt_seq"]
                 break
             except ValueError as exc:
                 message = str(exc)
@@ -777,7 +924,49 @@ def handle_slide_auto_generate(handler: Any, name: str, slide_id: int, payload: 
                 else:
                     current_slide["lock_updated_at"] = previous_lock_updated_at
                 srv.save_status(target, current_status)
-    srv.json_response(handler, srv.ok("slide auto generation completed", project=name, data=result))
+    current_svg_bytes = generation_svg_path.read_bytes() if generation_svg_path.exists() else None
+    svg_changed = current_svg_bytes is not None and current_svg_bytes != previous_svg_bytes
+    review_invalidated = srv.invalidate_slide_review_for_project(name, slide_id) if svg_changed else False
+    fresh_qa = None
+    if payload.get("run_fresh_qa") is True and not candidate_mode:
+        status_before_qa = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
+        slide_before_qa = _find_slide_state(status_before_qa, slide_id)
+        previous_slide_status = str(slide_before_qa.get("status") or "svg_ready") if slide_before_qa else "svg_ready"
+        try:
+            qa_result = handle_slide_qa(handler, name, slide_id, respond=False)
+            latest_status = srv.load_status(target) or {}
+            latest_slide = _find_slide_state(latest_status, slide_id)
+            qa_status = str(latest_slide.get("qa_status") or "not_run") if latest_slide else "not_run"
+            qa_payload = qa_result if isinstance(qa_result, dict) else {}
+            quality_override = qa_payload.get("quality_override")
+            quality_blockers = quality_override.get("codes", []) if isinstance(quality_override, dict) else []
+            fresh_qa = {
+                "ran": True,
+                "qa_status": qa_status,
+                "error": "",
+                "summary": str(qa_payload.get("summary") or ""),
+                "reason_code": str(qa_payload.get("reason_code") or ""),
+                "findings": {
+                    "layout_blockers": qa_payload.get("layout_blockers") or [],
+                    "quality_blockers": quality_blockers,
+                },
+            }
+        except Exception as exc:
+            safe_error = _safe_error_text(srv, exc)
+            latest_status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
+            latest_slide = _find_slide_state(latest_status, slide_id)
+            if latest_slide is not None:
+                latest_slide["status"] = previous_slide_status
+                latest_slide["qa_status"] = "not_run"
+                latest_slide.pop("qa_started_at", None)
+                latest_slide["lock_updated_at"] = srv.iso_now()
+                srv.save_status(target, latest_status)
+            fresh_qa = {"ran": True, "qa_status": "not_run", "error": safe_error}
+    response_data = dict(result) if isinstance(result, dict) else {"generation_result": result}
+    response_data["review_invalidated"] = review_invalidated
+    if fresh_qa is not None:
+        response_data["fresh_qa"] = fresh_qa
+    srv.json_response(handler, srv.ok("slide auto generation completed", project=name, data=response_data))
     return True
 
 
@@ -1041,6 +1230,7 @@ def handle_slide_export_pptx(handler: Any, name: str, slide_id: int) -> bool:
 
 
 def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) -> bool:
+    from doctor_export import parse_svg_document
     from workbench import server as srv
 
     target = srv.project_dir(name)
@@ -1066,7 +1256,31 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
     srv.save_status(target, status)
     readiness = srv.compute_export_readiness_full(name, target, status)
     readiness = srv.apply_real_generation_guards(target, status, readiness)
-    if not readiness["ready"]:
+    invalid_svgs = []
+    missing_outputs = [
+        slide["slide_id"] for slide in status["slides"]
+        if not (target / slide["svg_path"]).is_file()
+    ]
+    for path in sorted((target / "svg_output").glob("slide_*.svg")):
+        try:
+            parse_svg_document(path.read_text(encoding="utf-8"))
+        except (ET.ParseError, OSError, ValueError, LookupError):
+            invalid_svgs.append(path.name)
+    if (
+        not readiness["artifact_buildable"]
+        or readiness.get("real_generation_blocked")
+        or missing_outputs
+        or invalid_svgs
+    ):
+        readiness["ready"] = False
+        readiness["artifact_buildable"] = False
+        readiness["status"] = "not_ready"
+        if missing_outputs:
+            readiness["missing_slides"] = sorted(set(readiness["missing_slides"]) | set(missing_outputs))
+            if not any(reason.startswith("Missing SVGs") for reason in readiness["reasons"]):
+                readiness["reasons"].append(f"Missing SVGs for slides: {readiness['missing_slides']}")
+        if invalid_svgs:
+            readiness["reasons"].append(f"Invalid SVG XML: {', '.join(invalid_svgs)}")
         code = "project_not_export_ready"
         message = "project is not export-ready"
         if readiness.get("real_generation_blocked"):
@@ -1108,8 +1322,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
             "last_error_context": {},
         },
     )
-    placeholder_slides = _export_placeholder_slide_ids(readiness)
-    temporary_placeholders = _install_temporary_export_placeholders(target, placeholder_slides)
+    placeholder_slides = []
     used_mode = requested_mode if requested_mode in {"release-safe", "premium"} else "dev-fast"
     if fresh_requested and used_mode in {"release-safe", "premium"}:
         fresh = srv.run_finalize_fresh(name, used_mode)
@@ -1131,10 +1344,11 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
         finalize = srv.run_finalize(
             srv.FinalizeRequest(
                 project=name,
+                project_path=srv.project_path_override(name),
                 enable_layout_lint=True,
                 enable_visual_qa=True,
                 enable_preflight=False,
-                strict=False,
+                strict=True,
                 safe_area_profile="presentation",
                 snapshots=True,
             )
@@ -1144,7 +1358,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
         stderr = finalize.stderr
         summary = finalize.summary
         finalize_command = (
-            f"cd my-ppt-skill && python scripts/build_project.py projects/{name} --phase finalize --skip-render "
+            f"cd my-ppt-skill && python scripts/build_project.py {srv.project_cli_path(name)} --phase finalize --skip-render "
             "--enable-layout-lint --enable-visual-qa --strict --safe-area-profile presentation --snapshots"
         )
         manifest_path = finalize.manifest_path
@@ -1154,8 +1368,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
     fallback_used = False
     warning_gate_blocked = False
     if (
-        used_mode in {"release-safe", "premium"}
-        and returncode != 0
+        returncode != 0
         and _strict_quality_gate_failed(stdout, stderr, summary)
     ):
         strict_status = srv.load_status(target) or status
@@ -1167,6 +1380,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
             fallback = srv.run_finalize(
                 srv.FinalizeRequest(
                     project=name,
+                    project_path=srv.project_path_override(name),
                     enable_layout_lint=True,
                     enable_visual_qa=True,
                     enable_preflight=False,
@@ -1199,7 +1413,6 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
             summary = fallback.summary or "relaxed finalize completed after strict warning gate"
             finalize_command = f"{finalize_command} && relaxed fallback finalize"
             manifest_path = fallback.manifest_path
-    _cleanup_temporary_export_placeholders(temporary_placeholders)
     export = srv.exported_pptx_path(target, require_current=True)
     next_status = srv.load_status(target) or srv.build_initial_status_from_blueprint(name, target)
     srv.sync_status_slides_with_blueprint(target, next_status)
@@ -1241,7 +1454,6 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
         export_artifact_ok
         and (
             fallback_used
-            or placeholder_slides
             or preflight_blockers
             or user_quality.get("manual_review_required")
             or evidence["manual_review_required"]
@@ -1261,6 +1473,22 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
         "manual_review_required": review_required_export,
         "strict_warning": _first_warning_line(strict_stdout, strict_stderr),
     }
+    review_findings = []
+    if review_required_export:
+        for filename, key in (("planning-report.json", "hard_blockers"), ("layout-lint-report.json", "findings")):
+            report = _read_json_object(target / "qa" / filename)
+            review_findings.extend(
+                {**item, "slide_id": item.get("slide_id") or _slide_id_from_path_or_message(item.get("path"))}
+                for item in report.get(key, [])
+                if isinstance(item, dict)
+                and (item.get("severity") == "error" or item.get("code") == "overflow-risk-high")
+            )
+    review_fields = {
+        "review_required": review_required_export,
+        "manual_review_required": review_required_export,
+        "fallback_used": fallback_used,
+        "review_findings": review_findings,
+    }
     if returncode == 0 and export_artifact_ok:
         pptx_relpath = srv.to_relative_path(target, export)
         srv.update_export_status(
@@ -1270,6 +1498,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
                 "status": export_status_value,
                 "ready": True,
                 "pptx_path": pptx_relpath,
+                **review_fields,
                 "last_returncode": 0,
                 "last_error": "",
                 "last_error_code": "",
@@ -1285,6 +1514,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
                 "status": "review_required",
                 "ready": True,
                 "pptx_path": pptx_relpath,
+                **review_fields,
                 "last_returncode": returncode,
                 "last_error": "",
                 "last_error_code": "",
@@ -1299,6 +1529,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
                 "status": "failed",
                 "ready": True,
                 "pptx_path": "",
+                **review_fields,
                 "last_returncode": returncode,
                 "last_error": finalize_failure_message,
                 "last_error_code": "deck-finalize-failed",
@@ -1317,6 +1548,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
             },
         )
     finalize_status = export_status_value if export_artifact_ok else "failed"
+    pptx_relpath_value = srv.to_relative_path(target, export) if export is not None else ""
     data = {
         "returncode": returncode,
         "stdout": stdout,
@@ -1324,6 +1556,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
         "summary": summary,
         "manifest_path": manifest_path,
         "export_path": str(export) if export is not None else None,
+        "pptx_path": pptx_relpath_value,
         "finalize_command": finalize_command,
         "last_finalize_mode": evidence["last_finalize_mode"],
         "last_finalize_fresh_qa": evidence["last_finalize_fresh_qa"],
@@ -1332,15 +1565,18 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
         "last_contact_sheet_path": evidence["last_contact_sheet_path"],
         "qa_scope": evidence["qa_scope"],
         "checked_slide": evidence["checked_slide"],
-        "manual_review_required": evidence["manual_review_required"],
-        "delivery_blocked": evidence["delivery_blocked"],
+        **review_fields,
+        "delivery_blocked": build_delivery_contract_state(
+            next_status,
+            post_finalize_readiness,
+            {**evidence, "artifact_created": export_artifact_ok, "page_count_exported": exported_slides},
+        )["delivery_blocked"] if fallback_used else evidence["delivery_blocked"],
         "user_quality": user_quality,
         "finalize_status": finalize_status,
         "expected_slide_count": expected_slides,
         "exported_slide_count": exported_slides,
         "placeholder_slides": placeholder_slides,
         "strict_returncode": strict_returncode,
-        "fallback_used": fallback_used,
         "strict_warning_gate_blocked": warning_gate_blocked,
     }
     if preflight_blockers:
@@ -1350,7 +1586,7 @@ def handle_project_finalize(handler: Any, name: str, payload: dict[str, Any]) ->
     if fallback_used:
         data["strict_warning"] = _first_warning_line(strict_stdout, strict_stderr)
     if finalize_status == "failed" and returncode != 0:
-        data["doctor_hint"] = f"cd my-ppt-skill && python scripts/doctor_export.py projects/{name}"
+        data["doctor_hint"] = f"cd my-ppt-skill && python scripts/doctor_export.py {srv.project_cli_path(name)}"
     srv.record_page_event_for_project(
         name,
         0,

@@ -10,6 +10,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from g2_evaluation import (
+    MEASUREMENT_DIMENSIONS,
+    build_run_identity,
+    changed_files,
+    code_identity,
+    evaluator_bundle_paths,
+    evaluator_bundle_record,
+    measurement_for_runner,
+    snapshot_files,
+    validate_cohort_entry,
+)
+
 from run_fixed_baseline import (
     _pick_summary_lines,
     _resolve_input_path,
@@ -18,6 +30,7 @@ from run_fixed_baseline import (
     build_command,
     classify_failure,
     load_set_config,
+    Mode,
     summarize_results,
 )
 
@@ -64,10 +77,14 @@ def _safe_rate(numerator: int, denominator: int) -> float:
     return round((numerator / denominator) * 100, 2)
 
 
-def _mode_sequence(mode: str) -> list[str]:
+def _mode_sequence(mode: str) -> list[Mode]:
     if mode == "both":
         return ["dev-fast", "release-safe"]
-    return [mode]
+    if mode == "dev-fast":
+        return ["dev-fast"]
+    if mode == "release-safe":
+        return ["release-safe"]
+    raise ValueError(f"Unsupported mode: {mode}")
 
 
 def _build_project_meta(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -119,8 +136,13 @@ def validate_manual_review_contract(config: dict[str, Any]) -> list[str]:
     return violations
 
 
-def _holdout_required_artifacts(project_name: str, *, skill_dir: Path) -> tuple[list[str], list[str]]:
-    base = skill_dir / "projects" / project_name
+def _holdout_required_artifacts(
+    project_name: str,
+    *,
+    skill_dir: Path,
+    project_path: str = "",
+) -> tuple[list[str], list[str]]:
+    base = Path(project_path).expanduser() if project_path.strip() else skill_dir / "projects" / project_name
     required = [
         "style_route.json",
         "art_direction.md",
@@ -141,6 +163,10 @@ def run_blind_eval_set(
 ) -> list[dict[str, Any]]:
     py = sys.executable
     modes = _mode_sequence(mode)
+    cohort_enabled = config.get("cohort_contract_version") == 1
+    identity_code = code_identity(skill_dir.parent) if cohort_enabled else {}
+    evaluator_files = evaluator_bundle_paths(skill_dir, include_blind_review=True) if cohort_enabled else []
+    experiment_id = str(config.get("experiment_id") or f"blind-eval:{config.get('set_name') or 'unnamed'}")
     projects = config.get("projects")
     if not isinstance(projects, list):
         return []
@@ -154,6 +180,9 @@ def run_blind_eval_set(
             continue
 
         role = str(project_entry.get("baseline_role") or "unknown").strip()
+        sample = validate_cohort_entry(project_entry) if cohort_enabled else None
+        if sample and ((sample["role"] == "holdout") != (role == "blind_holdout")):
+            raise ValueError("cohort role=holdout and baseline_role=blind_holdout must agree")
         expected_map = project_entry.get("expected")
         expected_map = expected_map if isinstance(expected_map, dict) else {}
         configured_modes_raw = project_entry.get("modes")
@@ -163,18 +192,26 @@ def run_blind_eval_set(
             else {"dev-fast", "release-safe"}
         )
 
+        project_path_text = str(project_entry.get("project_path") or "").strip()
+        project_root = (
+            Path(project_path_text).expanduser().resolve()
+            if project_path_text
+            else (skill_dir / "projects" / project_name).resolve()
+        )
         required_artifacts, missing_artifacts = _holdout_required_artifacts(
             project_name,
             skill_dir=skill_dir,
+            project_path=project_path_text,
         )
 
         for run_mode in modes:
             if run_mode not in configured_modes:
                 continue
+            input_snapshot = snapshot_files(project_root) if sample else ()
+            started_at = datetime.now().isoformat(timespec="seconds")
 
             if role == "blind_holdout" and missing_artifacts:
-                results.append(
-                    {
+                record = {
                         "project": project_name,
                         "mode": run_mode,
                         "baseline_role": role,
@@ -187,15 +224,51 @@ def run_blind_eval_set(
                         "stderr_summary": "",
                         "failure_category": "",
                         "command_error": "",
-                        "ran_at": datetime.now().isoformat(timespec="seconds"),
+                        "ran_at": started_at,
                         "admission_status": "admission_blocked",
                         "admission_missing_artifacts": missing_artifacts,
                         "admission_required_artifacts": required_artifacts,
+                        "measurement": measurement_for_runner(
+                            mode=run_mode, status="pending", family=str(project_entry.get("family") or "generation")
+                        ),
                     }
-                )
+                if sample:
+                    record.update(sample)
+                    record["run_identity"] = build_run_identity(
+                        experiment_id=experiment_id,
+                        started_at=started_at,
+                        code=identity_code,
+                        runtime_component="component.finalize-export-qa",
+                        sample=sample,
+                        sample_context={
+                            key: project_entry.get(key)
+                            for key in ("expected", "modes", "baseline_role", "source")
+                        },
+                        input_files=[],
+                        prompt=None,
+                        generation={
+                            "status": "unavailable",
+                            "provider": "unavailable",
+                            "model": "unavailable",
+                            "params": None,
+                            "fallback_used": None,
+                            "reason": "blind baseline does not replay generation and fixture provenance is not attached",
+                        },
+                        evaluator_files=evaluator_files,
+                        output_files=[],
+                        input_snapshot=input_snapshot,
+                        output_changes=(),
+                    )
+                results.append(record)
                 continue
 
-            command = build_command(py, mode=run_mode, project=project_name, slide=slide)
+            command = build_command(
+                py,
+                mode=run_mode,
+                project=project_name,
+                slide=slide,
+                project_path=project_path_text,
+            )
             run = _run_command(command, cwd=skill_dir)
             status = "pass" if run.returncode == 0 else "fail"
             failure_category = ""
@@ -206,8 +279,7 @@ def run_blind_eval_set(
                     run.stderr,
                     command_error=run.command_error,
                 )
-            results.append(
-                {
+            record = {
                     "project": project_name,
                     "mode": run_mode,
                     "baseline_role": role,
@@ -220,12 +292,43 @@ def run_blind_eval_set(
                     "stderr_summary": _pick_summary_lines(run.stderr),
                     "failure_category": failure_category,
                     "command_error": run.command_error,
-                    "ran_at": datetime.now().isoformat(timespec="seconds"),
+                    "ran_at": started_at,
                     "admission_status": "admitted",
                     "admission_missing_artifacts": [],
                     "admission_required_artifacts": required_artifacts if role == "blind_holdout" else [],
+                    "measurement": measurement_for_runner(
+                        mode=run_mode, status=status, family=str(project_entry.get("family") or "generation")
+                    ),
                 }
-            )
+            if sample:
+                record.update(sample)
+                output_changes = changed_files(input_snapshot, snapshot_files(project_root))
+                record["run_identity"] = build_run_identity(
+                    experiment_id=experiment_id,
+                    started_at=started_at,
+                    code=identity_code,
+                    runtime_component="component.finalize-export-qa",
+                    sample=sample,
+                    sample_context={
+                        key: project_entry.get(key)
+                        for key in ("expected", "modes", "baseline_role", "source")
+                    },
+                    input_files=[],
+                    prompt=None,
+                    generation={
+                        "status": "unavailable",
+                        "provider": "unavailable",
+                        "model": "unavailable",
+                        "params": None,
+                        "fallback_used": None,
+                        "reason": "blind baseline does not replay generation and fixture provenance is not attached",
+                    },
+                    evaluator_files=evaluator_files,
+                    output_files=[],
+                    input_snapshot=input_snapshot,
+                    output_changes=output_changes,
+                )
+            results.append(record)
     return results
 
 
@@ -254,6 +357,14 @@ def enrich_results_with_sample_meta(
         merged["sample_note"] = sample_note
         merged["admission_status"] = str(row.get("admission_status") or "admitted")
         merged["admission_missing_artifacts"] = row.get("admission_missing_artifacts") or []
+        if isinstance(merged.get("measurement"), dict):
+            visual_status = "reviewed" if manual_status == "complete" else "pending" if role == "blind_holdout" else "not_measured"
+            merged["measurement"]["visual_quality"] = {
+                "status": visual_status,
+                "evidence": "manual review record" if manual_status == "complete" else "manual visual review not completed",
+                "value": manual_score,
+                "reviewer": manual_reviewer,
+            }
         enriched.append(merged)
     return enriched
 
@@ -605,6 +716,11 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = {
         "set_name": str(config.get("set_name") or ""),
+        "cohort_contract_version": config.get("cohort_contract_version"),
+        "experiment_id": str(config.get("experiment_id") or f"blind-eval:{config.get('set_name') or 'unnamed'}"),
+        "code": code_identity(Path(__file__).resolve().parents[2]) if config.get("cohort_contract_version") == 1 else {},
+        "measurement_dimensions": list(MEASUREMENT_DIMENSIONS),
+        "evaluator_bundle": evaluator_bundle_record(evaluator_bundle_paths(skill_dir, include_blind_review=True)),
         "set_path": str(set_path),
         "mode": args.mode,
         "slide": max(1, int(args.slide)),

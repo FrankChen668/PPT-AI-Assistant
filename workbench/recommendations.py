@@ -255,7 +255,14 @@ def export_recommended_next_action(status: dict, evidence: dict) -> dict | None:
             technical_message=technical_message,
         )
 
-    if delivery_contract.get("delivery_approved") is False:
+    review_required_downloadable = (
+        export_status == "review_required"
+        and has_export
+        and delivery_contract.get("delivery_status") == "downloadable_with_notes"
+        and delivery_contract.get("artifact_created") is True
+        and evidence.get("delivery_blocked") is False
+    )
+    if delivery_contract.get("delivery_approved") is False and not review_required_downloadable:
         return None
 
     if has_export and export_status in {"exported", "review_required"}:

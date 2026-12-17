@@ -90,7 +90,7 @@
       "grammar_id": "myth-vs-reality",
       "name": "误区到真实",
       "applies_to_tags": ["Before-After", "Two-Columns-Split"],
-      "keywords": ["误区", "真实", "不要神化", "纠偏", "myth", "reality"],
+      "keywords": ["误区", "不要神化", "纠偏", "myth", "reality"],
       "skeleton": "muted myth list -> directional bridge -> strong reality card",
       "dominant_object": "strong reality card",
       "accent_strategy": "accent corrected judgment and mandatory human action",

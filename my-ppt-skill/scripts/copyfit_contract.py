@@ -7,6 +7,8 @@ Dense slides must provide a slide_plan.json contract before finalize/export.
 from __future__ import annotations
 
 import json
+import math
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,75 @@ from typing import Any
 REQUIRED_BLOCK_KEYS = {"id", "box", "max_lines", "font_size_range", "compress_rule"}
 VALID_COMPRESS_RULES = {"shorten", "drop_secondary", "split"}
 VALID_PRIORITIES = {"must", "should", "can"}
+
+
+def estimate_text_width_px(text: str, font_size_px: float) -> float:
+    """Estimate mixed-script text width using em ratios; this is a planning bound, not a renderer."""
+    size = float(font_size_px)
+    if not math.isfinite(size) or size <= 0:
+        raise ValueError("font_size_px must be a positive finite number.")
+    width = 0.0
+    for char in str(text or ""):
+        if unicodedata.combining(char):
+            continue
+        east_asian = unicodedata.east_asian_width(char)
+        if east_asian in {"F", "W"}:
+            ratio = 1.0
+        elif char.isspace():
+            ratio = 0.28
+        elif char.isdigit():
+            ratio = 0.56
+        elif unicodedata.category(char).startswith("P"):
+            ratio = 0.35
+        elif char.isascii() and char.isupper():
+            ratio = 0.64
+        elif char.isascii() and char.islower():
+            ratio = 0.52
+        else:
+            ratio = 0.58
+        width += size * ratio
+    return round(width, 2)
+
+
+def evaluate_text_box_capacity(
+    text: str,
+    *,
+    box_width_px: float,
+    font_size_px: float,
+    max_lines: int = 1,
+    safety_margin: float = 0.12,
+) -> dict[str, Any]:
+    width = float(box_width_px)
+    margin = float(safety_margin)
+    if not math.isfinite(width) or width <= 0:
+        raise ValueError("box_width_px must be a positive finite number.")
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or max_lines < 1:
+        raise ValueError("max_lines must be a positive integer.")
+    if not math.isfinite(margin) or not 0 <= margin < 1:
+        raise ValueError("safety_margin must be between 0 and 1.")
+    available = width * (1 - margin)
+    measured_lines = [estimate_text_width_px(line, font_size_px) for line in (str(text or "").splitlines() or [""])]
+    estimated_lines = sum(max(1, math.ceil(line_width / available)) for line_width in measured_lines)
+    overloaded = estimated_lines > max_lines
+    return {
+        "box_width_px": round(width, 2),
+        "font_size_px": float(font_size_px),
+        "safety_margin": margin,
+        "available_width_px": round(available, 2),
+        "estimated_line_widths_px": measured_lines,
+        "estimated_lines": estimated_lines,
+        "max_lines": max_lines,
+        "over_budget": overloaded,
+        "recommendation": (
+            {
+                "action": "reflow_or_split",
+                "minimum_pages": max(2, math.ceil(estimated_lines / max_lines)),
+                "preserve_source_facts": True,
+            }
+            if overloaded
+            else None
+        ),
+    }
 
 
 @dataclass

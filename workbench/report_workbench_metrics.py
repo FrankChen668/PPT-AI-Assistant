@@ -14,6 +14,173 @@ from typing import Any
 DEFAULT_DAYS = 30
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROJECTS_ROOT = REPO_ROOT / "my-ppt-skill" / "projects"
+PROVIDER_ATTEMPT_EVENT = "slide_generate_attempt"
+PROVIDER_POSTPROCESS_EVENT = "slide_generate_postprocess"
+GENERATION_TERMINAL_EVENTS = {
+    "slide_generate_completed",
+    "slide_generate_failed",
+    "slide_generate_skipped",
+    "slide_generate_queue_timeout",
+}
+USAGE_TOKEN_FIELDS = ("input_tokens", "output_tokens", "total_tokens")
+FAILURE_REASON_EXCLUDED_EVENTS = frozenset({PROVIDER_ATTEMPT_EVENT, PROVIDER_POSTPROCESS_EVENT})
+
+
+def _int_value(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _distinct_provider_attempts(events: list[Any]) -> tuple[list[dict[str, Any]], int, int]:
+    """One entry per (generation_request_id, attempt_id); mirrored rows are counted, not re-added."""
+    seen: set[tuple[str, str]] = set()
+    attempts: list[dict[str, Any]] = []
+    duplicates = 0
+    without_identity = 0
+    for row in events:
+        if str(row["event_type"]) != PROVIDER_ATTEMPT_EVENT:
+            continue
+        payload = _parse_json_obj(str(row["payload_json"] or "{}"))
+        request_id = str(payload.get("generation_request_id") or "").strip()
+        attempt_id = str(payload.get("attempt_id") or "").strip()
+        if not request_id or not attempt_id:
+            without_identity += 1
+            continue
+        identity = (request_id, attempt_id)
+        if identity in seen:
+            duplicates += 1
+            continue
+        seen.add(identity)
+        attempts.append({"row": row, "payload": payload})
+    return attempts, duplicates, without_identity
+
+
+def _usage_summary(attempts: list[dict[str, Any]]) -> dict[str, Any]:
+    reported = [item for item in attempts if str(item["payload"].get("usage_status") or "") == "reported"]
+    unavailable = [item for item in attempts if str(item["payload"].get("usage_status") or "") != "reported"]
+    reasons: Counter[str] = Counter()
+    for item in unavailable:
+        reason = str(item["payload"].get("usage_unavailable_reason") or "").strip() or "unspecified"
+        reasons[reason] += 1
+
+    fields: dict[str, Any] = {}
+    complete = bool(attempts)
+    for field in USAGE_TOKEN_FIELDS:
+        values: list[int] = []
+        missing = 0
+        for item in attempts:
+            usage = item["payload"].get("usage")
+            value = _int_value(usage.get(field)) if isinstance(usage, dict) else None
+            if value is None:
+                missing += 1
+            else:
+                values.append(value)
+        if missing:
+            complete = False
+        fields[field] = {
+            "sum_reported_only": sum(values) if values else None,
+            "attempts_with_reported_value": len(values),
+            "attempts_without_reported_value": missing,
+        }
+    return {
+        "reported_attempts": len(reported),
+        "unavailable_attempts": len(unavailable),
+        "unavailable_reasons": [{"reason": reason, "count": count} for reason, count in reasons.most_common()],
+        "token_sums_are_full_coverage": complete,
+        "coverage_note": "sum_reported_only adds only values the provider returned; no money figure is derived",
+        **fields,
+    }
+
+
+def _provider_breakdown(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_provider: dict[str, dict[str, Any]] = {}
+    for item in attempts:
+        payload = item["payload"]
+        provider = str(payload.get("provider") or "unknown")
+        entry = by_provider.setdefault(
+            provider,
+            {
+                "provider": provider,
+                "attempts": 0,
+                "response_received": 0,
+                "request_failed": 0,
+                "outcome_unknown": 0,
+                "usage_reported": 0,
+                "usage_unavailable": 0,
+                "models": [],
+            },
+        )
+        entry["attempts"] += 1
+        outcome = str(payload.get("provider_outcome") or "")
+        if outcome == "response_received":
+            entry["response_received"] += 1
+        elif outcome == "request_failed":
+            entry["request_failed"] += 1
+        else:
+            entry["outcome_unknown"] += 1
+        if str(payload.get("usage_status") or "") == "reported":
+            entry["usage_reported"] += 1
+        else:
+            entry["usage_unavailable"] += 1
+        model_pair = {
+            "requested_model": payload.get("requested_model"),
+            "actual_model": payload.get("actual_model"),
+        }
+        if model_pair not in entry["models"]:
+            entry["models"].append(model_pair)
+    return [by_provider[provider] for provider in sorted(by_provider)]
+
+
+def _provider_request_summary(events: list[Any]) -> dict[str, Any]:
+    attempts, duplicate_rows, rows_without_identity = _distinct_provider_attempts(events)
+    postprocess_rows = [row for row in events if str(row["event_type"]) == PROVIDER_POSTPROCESS_EVENT]
+
+    response_received = sum(
+        1 for item in attempts if str(item["payload"].get("provider_outcome") or "") == "response_received"
+    )
+    request_failed = sum(
+        1 for item in attempts if str(item["payload"].get("provider_outcome") or "") == "request_failed"
+    )
+    outcome_unknown = len(attempts) - response_received - request_failed
+    failure_reasons: Counter[str] = Counter()
+    for item in attempts:
+        reason = str(item["payload"].get("failure_reason") or "").strip()
+        if reason:
+            failure_reasons[reason] += 1
+
+    requested_pairs = {
+        (str(row["task_id"]), int(row["slide_id"] or 0))
+        for row in events
+        if str(row["event_type"]) == "slide_generate_requested"
+    }
+    terminal_keys = {
+        (str(row["task_id"]), int(row["slide_id"] or 0))
+        for row in events
+        if str(row["event_type"]) in GENERATION_TERMINAL_EVENTS
+    }
+    missing_terminal = len(requested_pairs - terminal_keys)
+
+    return {
+        "attempts": len(attempts),
+        "duplicate_attempt_rows": duplicate_rows,
+        "attempt_rows_without_identity": rows_without_identity,
+        "response_received": response_received,
+        "request_failed": request_failed,
+        "outcome_unknown": outcome_unknown,
+        "attempt_failure_reasons": [{"reason": reason, "count": count} for reason, count in failure_reasons.most_common()],
+        "usage": _usage_summary(attempts),
+        "request_duration": _sec_stats([_int_value(item["row"]["duration_ms"]) for item in attempts]),
+        "postprocess_events": len(postprocess_rows),
+        "postprocess_duration": _sec_stats(
+            [_int_value(row["duration_ms"]) for row in postprocess_rows if row["duration_ms"] is not None]
+        ),
+        "page_requests": {
+            "missing_terminal": missing_terminal,
+            "definition": "requested (task, slide) pairs with no completed/failed/skipped/queue-timeout event for that page",
+        },
+        "by_provider": _provider_breakdown(attempts),
+    }
 
 
 def _parse_iso(ts: str) -> datetime | None:
@@ -184,6 +351,10 @@ def build_report(db_path: Path, days: int) -> dict[str, Any]:
 
     failure_reasons: Counter[str] = Counter()
     for row in recent_page_events:
+        if str(row["event_type"]) in FAILURE_REASON_EXCLUDED_EVENTS:
+            # Provider request receipts report their own failures in provider_requests; they carry
+            # no business reason_code and must not move this pre-existing distribution.
+            continue
         if str(row["status"] or "").lower() not in {"error", "failed"} and "failed" not in str(row["event_type"]):
             continue
         payload = _parse_json_obj(str(row["payload_json"] or "{}"))
@@ -261,6 +432,7 @@ def build_report(db_path: Path, days: int) -> dict[str, Any]:
             "success_rate_percent": generation_success_rate,
             "duration": _sec_stats(gen_durations),
         },
+        "provider_requests": _provider_request_summary(recent_page_events),
         "qa": {
             "completed": len(qa_completed),
             "passed": len(qa_passed),

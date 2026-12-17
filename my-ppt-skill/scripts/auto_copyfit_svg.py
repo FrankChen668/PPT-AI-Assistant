@@ -20,11 +20,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from render_theme import SAFE_H, SAFE_W, SAFE_X, SAFE_Y, fit_text_block, visual_width  # noqa: E402
-
-SAFE_AREA_PROFILES: dict[str, dict[str, float]] = {
-    "legacy": {"pad_x": 28.0, "pad_top": 28.0, "pad_bottom": 40.0},
-    "presentation": {"pad_x": 24.0, "pad_top": 24.0, "pad_bottom": 20.0},
-}
+from safe_area_profiles import safe_area_for_profile  # noqa: E402
 
 COPYFIT_PROFILES: dict[str, dict[str, float | int | str]] = {
     "preserve-design": {
@@ -479,7 +475,7 @@ def run_auto_copyfit(
         max_rounds,
     )
 
-    safe_cfg = SAFE_AREA_PROFILES.get(safe_area_profile, SAFE_AREA_PROFILES["presentation"])
+    safe_cfg = safe_area_for_profile(safe_area_profile)
     safe_left = SAFE_X - safe_cfg["pad_x"]
     safe_right = SAFE_X + SAFE_W + safe_cfg["pad_x"]
     safe_top = SAFE_Y - safe_cfg["pad_top"]

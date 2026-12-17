@@ -18,8 +18,6 @@ def resolve_phase_options(args: Namespace) -> PhaseOptions:
 
     enable_layout_lint = args.enable_layout_lint or args.phase == "authoring"
     safe_area_profile = args.safe_area_profile
-    if args.phase == "authoring" and safe_area_profile == "legacy":
-        safe_area_profile = "presentation"
 
     deterministic_repair = bool(args.deterministic_repair or args.auto_repair_failed_slides)
     used_legacy_repair_flag = bool(args.auto_repair_failed_slides and not args.deterministic_repair)

@@ -98,6 +98,10 @@ WORKBENCH_DEEPSEEK_API_KEY=你的key
 在项目根目录执行：
 
 ```bash
+# Node.js 24
+python -m pip install -r requirements-workbench.txt
+npm ci --prefix workbench/frontend
+npm --prefix workbench/frontend run build
 python -m workbench.healthcheck
 ```
 

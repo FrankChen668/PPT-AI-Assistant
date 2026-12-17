@@ -20,6 +20,13 @@ CORE_EXPORTER = DEFAULT_EXPECTED_CWD / "ppt-ai-core" / "scripts" / "svg_to_pptx.
 BAD_TAGS = {"foreignObject", "script"}
 
 
+def parse_svg_document(content: str) -> ET.Element:
+    root = ET.fromstring(content)
+    if root.tag not in {"svg", "{http://www.w3.org/2000/svg}svg"}:
+        raise ET.ParseError("Document root is not SVG")
+    return root
+
+
 @dataclass
 class DoctorFinding:
     severity: str
@@ -172,7 +179,7 @@ def run_export_doctor(
             continue
 
         try:
-            root = ET.fromstring(content)
+            root = parse_svg_document(content)
         except ET.ParseError as exc:
             _emit(
                 findings,

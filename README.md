@@ -3,13 +3,14 @@
 **本地运行的 AI PPT 生产工具，从真实材料生成逐页 PPT，支持单页修改，并导出原生可编辑 PPTX。**
 
 ---
-## 
 **利用下班和休息时间自己搞的，不是专业人员，使用过程中可能仍然有问题，还请多包涵**
 **完全不懂一行代码，全程AIcoding，后续也会开源一套ai coding 方法论出来**
-**近期没有时间更新本项目，计划在国庆期间将项目做优化升级，比如UI的升级，PPT样式升级、减少复刻模式下的token消耗并提升速度**
 
 
-## ⚡ Public Alpha
+
+## ⚡ Public Alpha v0.2.0-alpha
+
+Multi-page PDF replication is experimental. Review each slide before delivery.
 
 - **当前为 Public Alpha**，非 production-ready
 - **已真实验证**：材料输入 → 大纲确认 → 逐页生成 → 单页修改 → QA → 原生 PPTX → PowerPoint 复核
@@ -72,6 +73,10 @@ cd ..
 # }
 
 # 5. 运行健康检查
+# Node.js 24
+python -m pip install -r requirements-workbench.txt
+npm ci --prefix workbench/frontend
+npm --prefix workbench/frontend run build
 python -m workbench.healthcheck
 
 # 6. 启动 Workbench

@@ -19,6 +19,7 @@ class SlideQaRequest:
     project: str
     slide_id: int
     snapshots: bool = True
+    project_path: Path | None = None
 
 
 @dataclass
@@ -49,10 +50,16 @@ def run_slide_qa(request: SlideQaRequest) -> SlideQaResult:
     if request.slide_id < 1:
         raise ValueError("slide_id must be >= 1")
 
+    project_dir = (
+        request.project_path.resolve()
+        if request.project_path is not None
+        else (SKILL_DIR / "projects" / request.project).resolve()
+    )
+    project_arg = str(project_dir) if request.project_path is not None else f"projects/{request.project}"
     command = [
         sys.executable,
         "scripts/qa_project.py",
-        f"projects/{request.project}",
+        project_arg,
     ]
     if request.snapshots:
         command.append("--snapshots")
@@ -71,7 +78,6 @@ def run_slide_qa(request: SlideQaRequest) -> SlideQaResult:
 
     stdout = _tail(completed.stdout)
     stderr = _tail(completed.stderr)
-    project_dir = (SKILL_DIR / "projects" / request.project).resolve()
     report_path = (project_dir / "qa" / "report.md").resolve()
     report_excerpt = load_report_markdown_excerpt(project_dir, limit=2000)
 

@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from workbench.page_director import explicit_main_structure
+
 SKILL_DIR = Path(__file__).resolve().parents[1] / "my-ppt-skill"
 SKILL_SCRIPTS_DIR = SKILL_DIR / "scripts"
 FORMAL_ARTIFACTS = (
@@ -54,7 +56,47 @@ BLUEPRINT_BRIDGE_FIELDS = (
     "scene_route",
     "execution_policy",
     "execution",
+    "source_observations",
+    "page_type",
+    "golden_reference",
+    "text_capacity",
+    "chart_spec",
+    "toc_entries",
 )
+
+# Carriers that describe which catalog grammar the page uses. They stop describing the page once
+# the user declared the structure, but the design-director contract requires the fields to exist,
+# so they are emptied rather than removed (a missing field is reported as a story-generation defect).
+# `evidence_artifact_plan` belongs here because its requirement is derived from the catalog grammar
+# record the declaration replaced; leaving it set also flips the executor prompt into the
+# structure-contract assembly, which is a behaviour change Spec A does not own.
+# `section_rhythm_role` stays untouched: a deck-rhythm position is not the page composition, and
+# emptying it would hide this page from the rhythm check.
+CATALOG_GRAMMAR_FIELDS = (
+    "visual_grammar_id",
+    "visual_grammar_name",
+    "primary_grammar_id",
+    "secondary_grammar_ids",
+    "composite_design_move",
+    "evidence_artifact_plan",
+    "secondary_content_policy",
+    "reference_case_ids",
+    "variation_note",
+    "avoid",
+)
+# The director derives these from the user's own words, so they outrank the inferred values.
+DECLARED_STRUCTURE_PAGE_FIELDS = (
+    "selected_archetype",
+    "visual_archetype",
+    "composition_intent",
+    "page_prompt_pattern",
+)
+DECLARED_STRUCTURE_CONTRACT_FIELDS = (
+    "focal_point",
+    "primary_read_path",
+)
+# The canonical owner's own "no imposed scaffold" shape (pipeline.visual_contracts freeform).
+FREEFORM_SCAFFOLD: dict[str, Any] = {"type": "freeform", "required_regions": []}
 
 
 class FormalPlanningStageError(RuntimeError):
@@ -239,6 +281,63 @@ def _is_empty_bridge_value(value: object) -> bool:
     return False
 
 
+def _empty_catalog_carrier(value: Any) -> Any:
+    if isinstance(value, list):
+        return []
+    if isinstance(value, dict):
+        return {}
+    return None
+
+
+def _apply_declared_structure(record: dict[str, Any], structure: str) -> None:
+    """Make the user-declared structure the grammar carrier of one plan record."""
+    for key in CATALOG_GRAMMAR_FIELDS:
+        if key in record:
+            record[key] = _empty_catalog_carrier(record[key])
+    record["design_move"] = structure
+    record["dominant_object"] = structure
+
+
+def _apply_declared_structure_contract(
+    contract: dict[str, Any],
+    seed_contract: dict[str, Any],
+    structure: str,
+    body: str,
+) -> None:
+    for key in DECLARED_STRUCTURE_CONTRACT_FIELDS:
+        if key in seed_contract:
+            contract[key] = seed_contract[key]
+    contract["composition_grammar"] = structure
+    contract["recommended_diagram_grammar"] = structure
+    contract["deterministic_scaffold"] = dict(FREEFORM_SCAFFOLD)
+    for budget_key in ("text_budget", "density_budget"):
+        budget = contract.get(budget_key)
+        if isinstance(budget, dict) and isinstance(budget.get("max_body_chars"), int):
+            # The budget may not instruct the executor to cut content the user scoped as the body.
+            budget["max_body_chars"] = max(budget["max_body_chars"], len(body))
+            if budget.get("body") and isinstance(budget["body"], str):
+                budget["body"] = body
+
+
+def _declared_main_structures(slides: object) -> dict[int, str]:
+    if not isinstance(slides, list):
+        return {}
+    result: dict[int, str] = {}
+    for slide in slides:
+        if not isinstance(slide, dict):
+            continue
+        try:
+            slide_id = int(slide.get("id") or slide.get("slide_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        structure = explicit_main_structure(str(slide.get("prompt") or "")) or explicit_main_structure(
+            str(slide.get("visual_intent") or "")
+        )
+        if slide_id > 0 and structure:
+            result[slide_id] = structure
+    return result
+
+
 def _merge_blueprint_bridge_fields(project_dir: Path, previous_plan: dict[str, Any]) -> None:
     current_path = project_dir / "slide_visual_plan.json"
     current = _read_json(current_path)
@@ -246,6 +345,20 @@ def _merge_blueprint_bridge_fields(project_dir: Path, previous_plan: dict[str, A
     current_slides = current.get("slides")
     if not isinstance(previous_slides, list) or not isinstance(current_slides, list):
         return
+    blueprint_path = project_dir / "blueprint.json"
+    source_slides = _read_json(blueprint_path).get("slides", []) if blueprint_path.is_file() else []
+    declared_main_structures = _declared_main_structures(source_slides)
+    source_by_id = {
+        int(slide.get("id") or 0): slide for slide in source_slides if isinstance(slide, dict)
+    }
+    story_path = project_dir / "design_story_plan.json"
+    story_plan = _read_json(story_path) if story_path.is_file() else {}
+    story_by_id = {
+        int(row.get("slide_id") or 0): row
+        for row in story_plan.get("slides", [])
+        if isinstance(row, dict)
+    }
+    story_changed = False
     previous_by_id = {
         int(item.get("slide_id") or item.get("id") or 0): item
         for item in previous_slides
@@ -266,14 +379,55 @@ def _merge_blueprint_bridge_fields(project_dir: Path, previous_plan: dict[str, A
                     item[key] = _merge_dict_defaults(item[key], previous[key])
         previous_contract = previous.get("visual_contract")
         current_contract = item.get("visual_contract")
-        if isinstance(previous_contract, dict) and isinstance(current_contract, dict):
-            item["visual_contract"] = _merge_dict_defaults(current_contract, previous_contract)
-        elif isinstance(previous_contract, dict) and _is_empty_bridge_value(current_contract):
-            item["visual_contract"] = previous_contract
+        if isinstance(previous_contract, dict):
+            # Seed advice must not compete with the fresh plan or the user's declared structure.
+            contract_defaults = {
+                key: value for key, value in previous_contract.items()
+                if key not in {"recommended_diagram_grammar", "must_answer_question"}
+            }
+            if isinstance(current_contract, dict):
+                item["visual_contract"] = _merge_dict_defaults(current_contract, contract_defaults)
+            elif _is_empty_bridge_value(current_contract):
+                item["visual_contract"] = contract_defaults
+
+        structure = declared_main_structures.get(slide_id, "")
+        contract = item.get("visual_contract")
+        if not structure or not isinstance(contract, dict):
+            continue
+        body = str((source_by_id.get(slide_id, {}).get("content") or {}).get("body") or "")
+        for key in DECLARED_STRUCTURE_PAGE_FIELDS:
+            if key in previous:
+                item[key] = previous[key]
+        canonical_density = current_contract.get("density_budget") if isinstance(current_contract, dict) else None
+        if isinstance(canonical_density, dict):
+            # The scene owner's budget governs the page; the single-claim POC budget does not.
+            contract["density_budget"] = canonical_density
+        _apply_declared_structure_contract(
+            contract,
+            previous_contract if isinstance(previous_contract, dict) else {},
+            structure,
+            body,
+        )
+        if isinstance(contract.get("density_budget"), dict):
+            item["density_budget"] = contract["density_budget"]
+        _apply_declared_structure(item, structure)
+        # Same rule the shared page authoring owner already uses: the layout objective
+        # states the page's composition intent.
+        item["layout_objective"] = structure
+        design_story = item.get("design_story")
+        if isinstance(design_story, dict):
+            _apply_declared_structure(design_story, structure)
+        story_row = story_by_id.get(slide_id)
+        if isinstance(story_row, dict):
+            _apply_declared_structure(story_row, structure)
+            story_changed = True
+
     for key in ("layout_exploration", "deck_rhythm_map"):
         if key in previous_plan and key not in current:
             current[key] = previous_plan[key]
     current_path.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if story_changed:
+        story_path.write_text(json.dumps(story_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _template_mode(project_dir: Path) -> str:
@@ -448,7 +602,12 @@ def run_formal_planning(project_dir: Path) -> dict[str, Any]:
 
         stage = "art_direction"
         generate_art_direction = _skill_function("generate_art_direction", "generate_art_direction")
-        generate_art_direction(project_dir, overwrite=True)
+        blueprint = _read_json(project_dir / "blueprint.json")
+        generate_art_direction(
+            project_dir,
+            overwrite=True,
+            declared_main_structures=_declared_main_structures(blueprint.get("slides")),
+        )
         _merge_blueprint_bridge_fields(project_dir, previous_visual_plan)
 
         validation = validate_formal_planning_artifacts(project_dir)

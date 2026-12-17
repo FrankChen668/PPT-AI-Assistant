@@ -373,12 +373,14 @@ def build_visual_contract(
             "choose focal point before writing SVG",
             "compress content before copyfit",
             "reserve whitespace before adding decoration",
+            "choose pyramid, cycle, radial or matrix geometry when the brief requires that relationship; keep long details in aligned annotations",
         ],
         "critic_checks": [
             "dominant focal point exists",
             "primary read path is visible in 3 seconds",
             "density budget is respected before copyfit",
             "anti-patterns are not visible in final SVG",
+            "verify arrow direction, canvas bounds and separation of footer text without inventing business facts",
         ],
         "relationship_model": (
             "satellites_support_core"

@@ -9,7 +9,8 @@ Workbench 启动脚本。
 默认访问：
     http://localhost:8765
 
-可信办公室内网共享需要显式设置 WORKBENCH_HOST=0.0.0.0，且当前没有认证、授权或用户数据隔离。
+默认监听 0.0.0.0（所有网络接口）；仅本机使用时设置 WORKBENCH_HOST=127.0.0.1。
+办公室内网共享仅限可信网络，并限制防火墙范围；当前没有认证、授权或用户数据隔离。
 """
 import os
 import sys
@@ -36,8 +37,8 @@ def load_env(path: Path) -> None:
 def main() -> None:
     load_env(ROOT / ".env")
 
-    # 把项目根加入路径，确保 workbench 包可导入。workbench package 在没有
-    # 显式 WORKBENCH_HOST 时使用 127.0.0.1；.env 中的显式 LAN 配置保持优先。
+    # 把项目根加入路径，确保 workbench 包可导入。监听默认值由 workbench.server 决定；
+    # .env 中的显式 WORKBENCH_HOST 配置会在 server.main() 中生效。
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
 

@@ -65,6 +65,12 @@ def _make_writable_temp_dir() -> Path:
     return Path(tempfile.mkdtemp())
 
 
+def _next_relationship_id(rels_xml: str) -> str:
+    """Return an unused numeric relationship id for one slide relationships part."""
+    used = [int(match) for match in re.findall(r'\bId="rId(\d+)"', rels_xml)]
+    return f"rId{max(used, default=0) + 1}"
+
+
 def create_pptx_with_native_svg(
     svg_files: list[Path],
     output_path: Path,
@@ -322,8 +328,9 @@ def create_pptx_with_native_svg(
                     # Update slide.xml.rels to add notes association
                     with open(rels_path, 'r', encoding='utf-8') as f:
                         slide_rels_content = f.read()
+                    notes_rid = _next_relationship_id(slide_rels_content)
                     notes_rel = (
-                        f'  <Relationship Id="rId10" '
+                        f'  <Relationship Id="{notes_rid}" '
                         f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" '
                         f'Target="../notesSlides/notesSlide{slide_num}.xml"/>'
                     )

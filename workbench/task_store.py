@@ -489,13 +489,14 @@ class TaskStore:
             conn.commit()
         return allocated
 
-    def delete_slide_review(self, task_id: str, slide_id: int) -> None:
+    def delete_slide_review(self, task_id: str, slide_id: int) -> bool:
         with self.connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 "DELETE FROM workbench_slide_reviews WHERE task_id = ? AND slide_id = ?",
                 (str(task_id or "").strip(), int(slide_id)),
             )
             conn.commit()
+            return cursor.rowcount > 0
 
     def upsert_slide_review(
         self,

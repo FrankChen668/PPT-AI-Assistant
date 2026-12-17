@@ -144,15 +144,36 @@ def incremental_context_profile(
             (project_dir / "svg_output" / f"slide_{slide_id:02d}.svg") for slide_id in sorted(set(changed_slides))
         )
     total_bytes = 0
+    page_bytes: dict[str, int] = {}
+    selected_ids = {str(slide_id) for slide_id in changed_slides or []}
     existing_files: list[str] = []
     for path in files:
         if not path.exists() or not path.is_file():
             continue
-        total_bytes += path.stat().st_size
         existing_files.append(project_relative_path_fn(project_dir, path))
+        if path.name in {"blueprint.json", "slide_visual_plan.json"}:
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (ValueError, OSError):
+                payload = None
+            slides = payload.get("slides") if isinstance(payload, dict) else None
+            if isinstance(slides, list):
+                for index, item in enumerate(slides, 1):
+                    if not isinstance(item, dict):
+                        continue
+                    slide_id = str(item.get("slide_id") or item.get("id") or index)
+                    if selected_ids and slide_id not in selected_ids:
+                        continue
+                    compact = {key: value for key, value in item.items() if key not in {
+                        "prompt", "source_refs", "candidate_archetypes", "design_story",
+                    }}
+                    size = len(json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    page_bytes[slide_id] = page_bytes.get(slide_id, 0) + size
+                continue
+        total_bytes += path.stat().st_size
     return {
         "context_file_count": len(existing_files),
-        "context_bytes_estimate": total_bytes,
+        "context_bytes_estimate": total_bytes + max(page_bytes.values(), default=0),
         "context_files": existing_files,
     }
 

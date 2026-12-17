@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 import sys
 from pathlib import Path
@@ -116,6 +117,18 @@ def _check_settings(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _check_http_backend() -> dict[str, Any] | None:
+    if str(os.environ.get("WORKBENCH_HTTP_BACKEND") or "fastapi").strip().lower() != "fastapi":
+        return None
+    missing = [name for name in ("fastapi", "uvicorn") if importlib.util.find_spec(name) is None]
+    keyring = importlib.util.find_spec("keyring") is not None
+    detail = "fastapi and uvicorn are available"
+    if missing:
+        detail = f"missing required fastapi backend packages: {', '.join(missing)}"
+    detail += "; keyring package " + ("available" if keyring else "unavailable (api_key_env remains supported)")
+    return {"status": "fail" if missing else "pass", "detail": detail}
+
+
 def run_healthcheck(repo_root: Path | None = None) -> dict[str, Any]:
     root = repo_root.resolve() if repo_root else detect_repo_root()
     checks = {
@@ -123,6 +136,9 @@ def run_healthcheck(repo_root: Path | None = None) -> dict[str, Any]:
         "paths": _check_required_paths(root),
         "settings": _check_settings(root),
     }
+    backend = _check_http_backend()
+    if backend is not None:
+        checks["http_backend"] = backend
     failed = sum(1 for item in checks.values() if item["status"] == "fail")
     passed = sum(1 for item in checks.values() if item["status"] == "pass")
     status = "fail" if failed else "pass"
